@@ -1426,18 +1426,15 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
 fn keepsake_group() -> SettingGroup {
     SettingGroup::new().items([SettingItem::render(|_, _, cx| {
         let muted = cx.theme().muted_foreground;
-        let poem_lines: Vec<SharedString> = t!("settings.about.keepsake_poem")
+        let couplets: Vec<SharedString> = t!("settings.about.keepsake_poem")
             .lines()
             .map(|line| SharedString::from(line.to_string()))
             .collect();
-        // 四句按两联排：前两句一联，后两句一联，中间空一点。
-        let stanzas: Vec<Vec<SharedString>> =
-            poem_lines.chunks(2).map(|stanza| stanza.to_vec()).collect();
         h_flex()
             .w_full()
             .justify_center()
             .items_center()
-            .gap_10()
+            .gap_12()
             .py_4()
             .child(
                 div()
@@ -1448,24 +1445,30 @@ fn keepsake_group() -> SettingGroup {
                     .size(rems(9.))
                     .rounded_full()
                     .overflow_hidden()
-                    .child(img(ABOUT_KEEPSAKE).size_full().object_fit(ObjectFit::Cover)),
+                    // A rounded parent clips only the rectangle in GPUI, so
+                    // the radius goes on the image too: that is what paints
+                    // the circle.
+                    .child(
+                        img(ABOUT_KEEPSAKE)
+                            .size_full()
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
             )
             .child(
                 v_flex()
-                    .min_w_0()
-                    .items_start()
-                    .gap_5()
-                    .child(v_flex().gap_4().font(keepsake_verse_font()).children(
-                        stanzas.into_iter().map(move |stanza| {
-                            v_flex().gap_1().children(stanza.into_iter().map(|line| {
-                                div()
-                                    .text_lg()
-                                    .line_height(rems(1.9))
-                                    .text_color(muted)
-                                    .child(line)
-                            }))
-                        }),
-                    ))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_8()
+                    .font(keepsake_verse_font())
+                    .children(couplets.into_iter().map(move |couplet| {
+                        div()
+                            .text_lg()
+                            .line_height(rems(1.9))
+                            .text_color(muted)
+                            .whitespace_nowrap()
+                            .child(couplet)
+                    }))
                     .child(
                         div()
                             .text_sm()
