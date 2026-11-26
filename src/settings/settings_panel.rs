@@ -21,10 +21,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    CatalogIcon, CenterTab, CheckForUpdates, CloseSettings, CopyAgentSkill, DownloadUpdate,
-    InstallAgentSkill, InstallCliCommand, OpenDownloadPage, OpenWebsite, RefreshCliIntegration,
-    RemoveAgentSkill, RemoveCliCommand, ShowUpdate,
+    ABOUT_KEEPSAKE, CatalogIcon, CenterTab, CheckForUpdates, CloseSettings, CopyAgentSkill,
+    CopyBridgePath, DownloadUpdate, InstallAgentSkill, InstallBridge, InstallCliCommand,
+    OpenDownloadPage, OpenWebsite, RefreshCliIntegration, RemoveAgentSkill, RemoveBridge,
+    RemoveCliCommand, ShowUpdate,
 };
+use crate::bridge::{BridgeClient, BridgeIntegration, BridgeStatus};
 use crate::cli::{AgentKind, BinaryStatus, CliIntegration, IntegrationStatus, SkillStatus};
 use crate::explorer::{FileIcon, FileIconKind};
 use crate::i18n::t;
@@ -75,6 +77,8 @@ pub struct SettingsPanel {
     store: Entity<SettingsStore>,
     /// What of the external CLI is installed, for 外部 CLI.
     integration: Entity<CliIntegration>,
+    /// What of the bastion bridge is deployed, for 堡垒机.
+    bridge: Entity<BridgeIntegration>,
     /// Where updating stands, for 关于.
     updater: Entity<Updater>,
     /// Where sync stands, for 同步.
@@ -99,7 +103,7 @@ pub struct SettingsPanel {
     shown_category: Rc<Cell<usize>>,
     focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 9],
     _font_scan: Task<()>,
     _lock_subscription: Option<Subscription>,
 }
@@ -108,6 +112,7 @@ impl SettingsPanel {
     pub fn new(
         store: Entity<SettingsStore>,
         integration: Entity<CliIntegration>,
+        bridge: Entity<BridgeIntegration>,
         updater: Entity<Updater>,
         sync: Entity<SyncService>,
         account: Entity<crate::account::AccountStore>,
@@ -124,6 +129,7 @@ impl SettingsPanel {
             cx.observe(&shortcuts, |_, _, cx| cx.notify()),
             cx.observe(&local_shell, |_, _, cx| cx.notify()),
             cx.observe(&integration, |_, _, cx| cx.notify()),
+            cx.observe(&bridge, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.observe(&sync, |_, _, cx| cx.notify()),
             cx.observe(&account, |_, _, cx| cx.notify()),
@@ -146,6 +152,7 @@ impl SettingsPanel {
             _lock_subscription: lock_subscription,
             store,
             integration,
+            bridge,
             updater,
             sync,
             account,
@@ -292,7 +299,7 @@ struct Category {
 type CategoryGroups = fn(&SettingsPanel, &App) -> Vec<SettingGroup>;
 
 /// The categories, in the order the left column lists them.
-const CATEGORIES: [Category; 10] = [
+const CATEGORIES: [Category; 11] = [
     Category {
         title: "settings.category.appearance",
         icon: CatalogIcon::Palette,
@@ -322,6 +329,11 @@ const CATEGORIES: [Category; 10] = [
         title: "settings.category.external_cli",
         icon: CatalogIcon::SquareTerminal,
         groups: external_cli_groups,
+    },
+    Category {
+        title: "settings.category.bridge",
+        icon: CatalogIcon::Network,
+        groups: bridge_groups,
     },
     Category {
         title: "settings.category.account",
@@ -1177,12 +1189,175 @@ fn external_cli_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     ]
 }
 
+/// 堡垒机: the four bridge programs, whether they are deployed and where,
+/// and the paths to type into a bastion's client settings.
+fn bridge_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
+    let integration = panel.bridge.read(cx);
+    let status = integration.status().cloned();
+    let folder = integration
+        .paths()
+        .map(|paths| paths.folder.display().to_string());
+    let entries = integration.paths().map_or_else(Vec::new, |paths| {
+        BridgeClient::ALL
+            .iter()
+            .map(|client| (*client, paths.program(*client).display().to_string()))
+            .collect()
+    });
+    vec![
+        SettingGroup::new()
+            .title(t!("settings.bridge.group"))
+            .description(t!("settings.bridge.description"))
+            .items([
+                bridge_status_item(folder, status),
+                bridge_paths_item(entries),
+            ]),
+    ]
+}
+
+/// Where the bridge programs stand, with the one thing to do about it.
+fn bridge_status_item(folder: Option<String>, status: Option<BridgeStatus>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let (line, action) = match (&folder, &status) {
+            (None, _) => (
+                RowStatus::Plain(t!("settings.bridge.unsupported").into()),
+                None,
+            ),
+            (Some(_), None) => (
+                RowStatus::Plain(t!("settings.bridge.checking").into()),
+                None,
+            ),
+            (Some(folder), Some(BridgeStatus::Missing)) => (
+                RowStatus::Plain(t!("settings.bridge.missing", path = folder).into()),
+                Some((t!("settings.bridge.deploy"), "bridge-deploy", true)),
+            ),
+            (Some(folder), Some(BridgeStatus::Installed)) => (
+                RowStatus::Deployed(folder.clone()),
+                Some((t!("settings.bridge.remove"), "bridge-remove", false)),
+            ),
+            (Some(_), Some(BridgeStatus::Outdated { version, moved })) => (
+                RowStatus::Warning(
+                    if *moved {
+                        t!("settings.bridge.moved")
+                    } else {
+                        match version {
+                            Some(version) => t!(
+                                "settings.bridge.outdated",
+                                version = version,
+                                current = crate::update::build_info::VERSION
+                            ),
+                            None => t!("settings.bridge.unknown_version"),
+                        }
+                    }
+                    .into(),
+                ),
+                Some((t!("settings.bridge.update"), "bridge-deploy", true)),
+            ),
+            (Some(_), Some(BridgeStatus::Unavailable)) => (
+                RowStatus::Warning(t!("settings.bridge.unavailable").into()),
+                None,
+            ),
+        };
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .child(div().text_sm().child(t!("settings.bridge.status")))
+                    .child(line.render("bridge-status", cx)),
+            )
+            .children(action.map(|(label, id, install)| {
+                row_button(id, label, install).on_click(move |_, window, cx| {
+                    if install {
+                        window.dispatch_action(Box::new(InstallBridge), cx);
+                    } else {
+                        window.dispatch_action(Box::new(RemoveBridge), cx);
+                    }
+                })
+            }))
+    })
+    .keywords(keywords(t!("settings.bridge.keywords")))
+}
+
+/// The four paths a bastion's client settings can point at.
+fn bridge_paths_item(entries: Vec<(BridgeClient, String)>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let supported = !entries.is_empty();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child(t!("settings.bridge.paths")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("settings.bridge.paths_description")),
+                    ),
+            )
+            .when(!supported, |column| {
+                column.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("settings.bridge.unsupported")),
+                )
+            })
+            .children(entries.iter().enumerate().map(|(ix, (client, path))| {
+                v_flex()
+                    .gap_3()
+                    .when(ix > 0, |row| row.child(Separator::horizontal()))
+                    .child(bridge_path_row(*client, path.clone(), cx))
+            }))
+    })
+    .keywords(keywords(t!("settings.bridge.keywords")))
+}
+
+fn bridge_path_row(client: BridgeClient, path: String, cx: &App) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_1()
+                .min_w_0()
+                .child(div().text_sm().child(client.name()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bridge-path-{}", client.key())))
+                        .test_support()
+                        .aria_label(path.clone())
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(path),
+                ),
+        )
+        .child(
+            Button::new(SharedString::from(format!("bridge-copy-{}", client.key())))
+                .outline()
+                .small()
+                .icon(Icon::new(IconName::Copy))
+                .label(t!("settings.bridge.copy"))
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(CopyBridgePath(client)), cx)
+                }),
+        )
+}
+
 /// 关于: 应用更新, as two rows: the version with where updating stands and
 /// the channel; then 隐私, whether usage statistics are sent.
 fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     let snapshot = panel.updater.read(cx).snapshot();
     let (analytics_reader, analytics_writer) = (panel.store.clone(), panel.store.clone());
-    vec![
+    let mut groups = vec![
         SettingGroup::new()
             .title(t!("settings.about.updates"))
             .items([
@@ -1226,7 +1401,59 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 }),
             )
             .description(t!("settings.about.website_description"))]),
-    ]
+    ];
+    // The keepsake is a Chinese verse for a Chinese reader: the English
+    // interface leaves it out rather than showing text it cannot translate.
+    if crate::i18n::locale() == "zh-CN" {
+        groups.push(keepsake_group());
+    }
+    groups
+}
+
+/// 关于 的末尾, below the settings: a small round photo and the verse that
+/// goes with it. Unlabelled on purpose: it is a keepsake, not a setting.
+fn keepsake_group() -> SettingGroup {
+    SettingGroup::new().items([SettingItem::render(|_, _, cx| {
+        let muted = cx.theme().muted_foreground;
+        let poem = t!("settings.about.keepsake_poem");
+        let lines: Vec<SharedString> = poem
+            .lines()
+            .map(|line| SharedString::from(line.to_string()))
+            .collect();
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap_4()
+            .py_2()
+            .child(
+                div()
+                    .id("about-keepsake")
+                    .test_support()
+                    .aria_label(t!("settings.about.keepsake_alt"))
+                    .size(rems(6.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .child(img(ABOUT_KEEPSAKE).size_full().object_fit(ObjectFit::Cover)),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .children(lines.into_iter().map(move |line| {
+                        div()
+                            .text_sm()
+                            .line_height(rems(1.75))
+                            .text_color(muted)
+                            .child(line)
+                    }))
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("settings.about.keepsake_note")),
+                    ),
+            )
+    })])
 }
 
 /// 当前版本: where updating stands under the title, and the version with the
@@ -1558,6 +1785,8 @@ fn row_button(id: impl Into<ElementId>, label: SharedString, install: bool) -> B
 enum RowStatus {
     /// ✓ 已安装于 the path, in the success colour.
     Installed(String),
+    /// ✓ 已部署于 the path, in the success colour.
+    Deployed(String),
     Plain(String),
     Warning(String),
 }
@@ -1575,6 +1804,20 @@ impl RowStatus {
                         .gap_1()
                         .child(Icon::new(IconName::Check).small())
                         .child(t!("settings.cli.installed_at"))
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(path),
+                        ),
+                ),
+            RowStatus::Deployed(path) => line
+                .aria_label(t!("settings.bridge.installed_at_path", path = path))
+                .text_color(cx.theme().success)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::Check).small())
+                        .child(t!("settings.bridge.installed_at"))
                         .child(
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())

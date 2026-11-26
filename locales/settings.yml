@@ -52,6 +52,9 @@ settings.category.shortcuts:
 settings.category.external_cli:
   zh-CN: 外部 CLI
   en: External CLI
+settings.category.bridge:
+  zh-CN: 堡垒机
+  en: Bastion hosts
 settings.category.sync:
   zh-CN: 云同步
   en: Cloud sync
@@ -520,6 +523,69 @@ settings.cli.skills_keywords:
   zh-CN: skill,Agent,检查,复制
   en: skill,agent,check,copy
 
+# 堡垒机桥接：把 xshell / putty 等入口部署到数据目录的 bridge，堡垒机把
+# 客户端路径指向它们。
+settings.bridge.group:
+  zh-CN: 堡垒机桥接
+  en: Bastion bridge
+settings.bridge.description:
+  zh-CN: 有些堡垒机允许指定点开会话时启动哪个客户端。把入口部署到固定目录，再在堡垒机的客户端设置里把「客户端路径」指向其中一个，ShellAs 就会打开对应会话。每次启动的参数记在数据目录的 bridge.log 里，密码显示为 ***。
+  en: Some bastion hosts let you choose the client that opens a session. Deploy the entries to a fixed folder, then point the bastion’s client path at one of them and ShellAs opens the session. Each launch is recorded in bridge.log in the data directory, with passwords shown as ***.
+settings.bridge.status:
+  zh-CN: 状态：
+  en: "Status:"
+settings.bridge.checking:
+  zh-CN: 正在检查…
+  en: Checking…
+settings.bridge.unsupported:
+  zh-CN: 此系统暂不支持部署堡垒机桥接
+  en: The bastion bridge can’t be deployed on this system yet
+settings.bridge.missing:
+  zh-CN: 未部署（%{path}）
+  en: Not deployed (%{path})
+settings.bridge.installed_at:
+  zh-CN: 已部署于
+  en: Deployed at
+settings.bridge.installed_at_path:
+  zh-CN: 已部署于 %{path}
+  en: Deployed at %{path}
+settings.bridge.outdated:
+  zh-CN: 入口是 %{version} 的，当前是 %{current}
+  en: The entries are from %{version}; this is %{current}
+settings.bridge.unknown_version:
+  zh-CN: 入口的版本未知，请重新部署
+  en: The entries’ version is unknown; deploy them again
+settings.bridge.moved:
+  zh-CN: 入口指向的 ShellAs 已经不在这里
+  en: The entries point at a ShellAs that is no longer here
+settings.bridge.unavailable:
+  zh-CN: 找不到随包的桥接程序：它们应在 ShellAs 程序旁边的 bridge 文件夹（开发时请先 cargo build）
+  en: The bridge programs the package carries are missing. They belong in the bridge folder beside the ShellAs program (in development, run cargo build first).
+settings.bridge.source_missing:
+  zh-CN: 找不到要部署的 %{path}：请重新安装 ShellAs，或先 cargo build
+  en: "Can’t find %{path} to deploy. Reinstall ShellAs, or run cargo build first."
+settings.bridge.paths:
+  zh-CN: 客户端路径
+  en: Client paths
+settings.bridge.paths_description:
+  zh-CN: 在堡垒机的客户端设置里，把「客户端路径」填成下面四个之一：要 Xshell 就填 xshell，要 PuTTY 就填 putty，SecureCRT、SecureNetTerm 同理。
+  en: "In the bastion’s client settings, set the client path to one of these four: xshell for Xshell, putty for PuTTY, and so on."
+settings.bridge.deploy:
+  zh-CN: 部署
+  en: Deploy
+settings.bridge.update:
+  zh-CN: 更新
+  en: Update
+settings.bridge.remove:
+  zh-CN: 移除
+  en: Remove
+settings.bridge.copy:
+  zh-CN: 复制路径
+  en: Copy path
+settings.bridge.keywords:
+  zh-CN: 堡垒机,桥接,xshell,putty,securecrt,securenetterm
+  en: bastion,bridge,xshell,putty,securecrt,securenetterm
+
 settings.about.updates:
   zh-CN: 应用更新
   en: Updates
@@ -576,6 +642,16 @@ settings.about.website:
 settings.about.website_description:
   zh-CN: 源代码、下载和更新内容。
   en: Source, downloads and release notes.
+# The keepsake at the foot of 关于: a photo and the verse beneath it.
+settings.about.keepsake_alt:
+  zh-CN: 小满的照片
+  en: A photo of Xiaoman
+settings.about.keepsake_poem:
+  zh-CN: "花未全开月未圆，\n半山微醉尽余欢。\n何须多虑盈亏事，\n终归小满胜万全。"
+  en: "The flower not yet full, the moon not yet round,\nHalf drunk on the hillside, savouring what remains.\nWhy fret over waxing and waning?\nAlmost full is better than all."
+settings.about.keepsake_note:
+  zh-CN: 小满未满，知时而谦。
+  en: Almost full, not yet full; humble in season.
 
 settings.highlight.pattern_placeholder:
   zh-CN: 例如：ERROR|WARN 或 failed\s+\d+
