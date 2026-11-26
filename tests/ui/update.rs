@@ -304,7 +304,7 @@ fn the_about_page_opens_the_website(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, cx| window.click("open-website", cx));
     assert_eq!(
         cx.opened_url().as_deref(),
-        Some("https://github.com/yunerduo/shell-rs")
+        Some("https://github.com/yunerduo/shellas")
     );
 }
 
@@ -476,7 +476,7 @@ async fn the_update_dialog_links_the_changelog_and_restarts_into_the_new_version
     in_frame(cx, handle, |window, cx| window.click("open-changelog", cx));
     assert_eq!(
         cx.opened_url().as_deref(),
-        Some("https://github.com/yunerduo/shell-rs/releases")
+        Some("https://github.com/yunerduo/shellas/releases")
     );
     let settings = cx.update(|cx| workspace.read(cx).settings().clone());
     cx.update(|cx| {
@@ -491,7 +491,7 @@ async fn the_update_dialog_links_the_changelog_and_restarts_into_the_new_version
     in_frame(cx, handle, |window, cx| window.click("open-changelog", cx));
     assert_eq!(
         cx.opened_url().as_deref(),
-        Some("https://github.com/yunerduo/shell-rs/releases")
+        Some("https://github.com/yunerduo/shellas/releases")
     );
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("update-dialog").is_some());

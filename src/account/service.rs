@@ -158,10 +158,11 @@ pub struct Quota {
 }
 
 /// Why an upload did not happen. A conflict carries the server's latest
-/// version so the user can choose to overwrite it or to download it.
+/// version so the client can compare the two copies; `None` means the server
+/// has no document of this kind yet (a probe with `X-Base-Version: 0`).
 #[derive(Clone, Debug)]
 pub enum UploadError {
-    Conflict { latest: DocumentReply },
+    Conflict { latest: Option<DocumentReply> },
     Quota(Quota),
     Other(AccountError),
 }
@@ -800,9 +801,10 @@ impl AccountService for HttpAccountService {
         }
         if status == reqwest::StatusCode::CONFLICT {
             let value = error_body(&text);
-            if let Some(latest) = value.get("latest").and_then(document_of) {
-                return Err(UploadError::Conflict { latest });
-            }
+            // A 409 with `latest: null` is how a probe for "is anything up
+            // there?" comes back when the cloud has no document yet.
+            let latest = value.get("latest").and_then(document_of);
+            return Err(UploadError::Conflict { latest });
         }
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let value = error_body(&text);

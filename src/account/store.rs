@@ -24,18 +24,47 @@ use super::service::{
     AccountError, DocumentReply, MAX_AVATAR_BYTES, MeReply, ProfileReply, SharedAccountService,
     SyncKind, UploadError,
 };
-use crate::app::{avatars_dir, cloud_dir, data_dir};
+use crate::app::{avatars_dir, data_dir};
 use crate::i18n::t;
 use crate::secrets::{SecretRef, SharedSecretStore};
 
-/// A cloud sync document the server refused because it has a newer one.
-/// The plain document is kept so 以本机覆盖云端 can be retried without
-/// rebuilding it.
+/// One cloud document a sync compared with the local copy.
 #[derive(Clone, Debug)]
-pub struct CloudConflict {
-    pub kind: SyncKind,
-    pub latest: DocumentReply,
-    plaintext: Vec<u8>,
+pub struct CloudSide {
+    pub version: i64,
+    /// `None` when the password in hand does not open it: the cloud copy was
+    /// sealed with a password this account no longer uses.
+    pub plaintext: Option<Vec<u8>>,
+}
+
+/// What one sync found when the two copies differ. Both documents are
+/// decided in one dialog; `local_empty` is only set when this computer has
+/// no saved connections, which turns 云端为主 into a silent replacement.
+#[derive(Clone, Debug)]
+pub struct CloudDecision {
+    pub settings: Option<CloudSide>,
+    pub hosts: Option<CloudSide>,
+    pub local_settings: Option<Vec<u8>>,
+    pub local_hosts: Vec<u8>,
+    pub local_empty: bool,
+}
+
+impl CloudDecision {
+    /// A side that could not be opened cannot be applied or merged.
+    pub fn unreadable(&self) -> bool {
+        [&self.settings, &self.hosts]
+            .into_iter()
+            .flatten()
+            .any(|side| side.plaintext.is_none())
+    }
+
+    pub fn settings_base(&self) -> Option<i64> {
+        self.settings.as_ref().map(|side| side.version)
+    }
+
+    pub fn hosts_base(&self) -> Option<i64> {
+        self.hosts.as_ref().map(|side| side.version)
+    }
 }
 
 /// What happened outside the store's own state, for the workspace to turn
@@ -55,11 +84,18 @@ pub enum AccountEvent {
     /// each came out, in the order they were sent.
     CloudUploadFinished(Vec<UploadOutcome>),
     CloudFailed(UploadError),
-    CloudConflict(CloudConflict),
-    /// The cloud settings document, opened and ready to apply.
-    SettingsDownloaded(Vec<u8>),
-    /// The cloud hosts document, written here for review.
-    HostsDownloaded(PathBuf),
+    /// The cloud and this computer differ. One dialog decides both
+    /// documents.
+    CloudDecisionReady(CloudDecision),
+    /// This computer had no connections, so the cloud copy replaced it
+    /// without asking.
+    CloudAdopted {
+        settings: Option<Vec<u8>>,
+        hosts: Option<Vec<u8>>,
+    },
+    /// A session resumed at start-up, token and profile in hand. The
+    /// workspace starts the once-per-launch cloud sync from here.
+    SignedIn,
     /// 改密码 succeeded: the server ended every session, this computer's
     /// included, so the account is signed out again.
     PasswordChanged,
@@ -105,8 +141,8 @@ pub enum ProfileChange {
 struct PendingUpload {
     kind: SyncKind,
     plaintext: Vec<u8>,
-    /// `Some(version)` after the user chose 以本机覆盖云端; `None` uses the
-    /// version this computer last uploaded.
+    /// `Some(version)` when the upload overwrites a cloud version this sync
+    /// compared with; `None` uses the version this computer last uploaded.
     base: Option<i64>,
 }
 
@@ -130,9 +166,13 @@ pub struct AccountStore {
     /// What the current upload operation's documents came to, until the
     /// queue is empty and the result is said in one notice.
     batch: Vec<UploadOutcome>,
-    conflict: Option<CloudConflict>,
-    /// Whether a cloud download is in flight, so it is not started twice.
-    downloading: bool,
+    /// The documents a sync found differing, held until the user picks one
+    /// of the four answers.
+    decision: Option<CloudDecision>,
+    /// A sync waiting for the password prompt, set by a start-up sync.
+    queued_sync: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    /// A sync is comparing or downloading; no second one starts on top.
+    syncing: bool,
     /// The email avatar service's picture for the current mailbox, when one
     /// was cached. `None` falls back to the initial.
     email_avatar: Option<PathBuf>,
@@ -148,6 +188,138 @@ pub struct AccountStore {
 }
 
 impl EventEmitter<AccountEvent> for AccountStore {}
+
+/// What one sync saw, gathered off the UI thread.
+struct SyncReport {
+    local_settings: Option<Vec<u8>>,
+    local_hosts: Vec<u8>,
+    /// No saved hosts or groups, so the cloud may replace this computer.
+    local_empty: bool,
+    /// Cloud documents that exist, with the plaintext when the password in
+    /// hand opens them.
+    cloud: Vec<(SyncKind, CloudSide)>,
+    /// Documents the cloud did not have, now there as their first version.
+    uploaded: Vec<(SyncKind, DocumentReply)>,
+    failures: Vec<(SyncKind, UploadError)>,
+}
+
+/// Compare both documents with the cloud, one after the other, without
+/// touching what is up there: a version-0 base is answered with the latest
+/// metadata instead of being written.
+fn sync_documents(
+    service: SharedAccountService,
+    token: Zeroizing<String>,
+    password: Zeroizing<String>,
+    salt: String,
+    settings: Option<Vec<u8>>,
+    hosts: Vec<u8>,
+) -> SyncReport {
+    let mut report = SyncReport {
+        local_settings: settings.clone(),
+        local_empty: cloud_sync::hosts_document_is_empty(&hosts),
+        local_hosts: hosts.clone(),
+        cloud: Vec::new(),
+        uploaded: Vec::new(),
+        failures: Vec::new(),
+    };
+    match cloud_sync::derive_key(password.as_str(), &salt) {
+        Ok(key) => {
+            if let Some(settings) = settings.as_deref() {
+                sync_one(
+                    &service,
+                    token.as_str(),
+                    &key,
+                    SyncKind::Settings,
+                    settings,
+                    &mut report,
+                );
+            }
+            sync_one(
+                &service,
+                token.as_str(),
+                &key,
+                SyncKind::Hosts,
+                &hosts,
+                &mut report,
+            );
+        }
+        Err(error) => {
+            let error = AccountError::Server(error.to_string());
+            report
+                .failures
+                .push((SyncKind::Settings, UploadError::Other(error.clone())));
+            report
+                .failures
+                .push((SyncKind::Hosts, UploadError::Other(error)));
+        }
+    }
+    report
+}
+
+fn sync_one(
+    service: &SharedAccountService,
+    token: &str,
+    key: &Zeroizing<[u8; 32]>,
+    kind: SyncKind,
+    plaintext: &[u8],
+    report: &mut SyncReport,
+) {
+    let sealed = match cloud_sync::seal(key, plaintext) {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            report.failures.push((
+                kind,
+                UploadError::Other(AccountError::Server(error.to_string())),
+            ));
+            return;
+        }
+    };
+    let digest = cloud_sync::sha256_hex(&sealed);
+    match service.upload_document(token, kind, sealed.clone(), &digest, Some(0)) {
+        Ok(reply) => report.uploaded.push((kind, reply)),
+        // No document of this kind yet: the probe found an empty cloud, so
+        // this upload is the real first version.
+        Err(UploadError::Conflict { latest: None }) => {
+            match service.upload_document(token, kind, sealed, &digest, None) {
+                Ok(reply) => report.uploaded.push((kind, reply)),
+                Err(error) => report.failures.push((kind, error)),
+            }
+        }
+        Err(UploadError::Conflict {
+            latest: Some(latest),
+        }) => match service.download_document(token, kind, latest.version) {
+            Ok(sealed) => {
+                let plaintext = cloud_sync::open(key, &sealed).ok();
+                report.cloud.push((
+                    kind,
+                    CloudSide {
+                        version: latest.version,
+                        plaintext,
+                    },
+                ));
+            }
+            Err(error) => report.failures.push((kind, UploadError::Other(error))),
+        },
+        Err(error) => report.failures.push((kind, error)),
+    }
+}
+
+fn take_side(sides: &mut Vec<(SyncKind, CloudSide)>, kind: SyncKind) -> Option<CloudSide> {
+    let index = sides.iter().position(|(seen, _)| *seen == kind)?;
+    Some(sides.remove(index).1)
+}
+
+/// Whether a cloud side was found and says something else than the local
+/// document. An unreadable side counts as different: it cannot be compared.
+fn side_differs(kind: SyncKind, local: Option<&[u8]>, side: &Option<CloudSide>) -> bool {
+    let (Some(local), Some(side)) = (local, side) else {
+        return false;
+    };
+    match &side.plaintext {
+        None => true,
+        Some(cloud) => !cloud_sync::documents_agree(kind, local, cloud),
+    }
+}
 
 impl AccountStore {
     pub fn new(path: Option<PathBuf>, secrets: SharedSecretStore, cx: &mut Context<Self>) -> Self {
@@ -181,8 +353,9 @@ impl AccountStore {
             pending: VecDeque::new(),
             uploading: false,
             batch: Vec::new(),
-            conflict: None,
-            downloading: false,
+            decision: None,
+            queued_sync: None,
+            syncing: false,
             email_avatar,
             gravatar_for: None,
             server_avatar,
@@ -262,8 +435,8 @@ impl AccountStore {
         self.notice
     }
 
-    pub fn conflict(&self) -> Option<&CloudConflict> {
-        self.conflict.as_ref()
+    pub fn decision(&self) -> Option<&CloudDecision> {
+        self.decision.as_ref()
     }
 
     /// What the AI assistant calls the user, when signed in. `None` keeps
@@ -447,7 +620,9 @@ impl AccountStore {
         self.sync_password = None;
         self.pending.clear();
         self.batch.clear();
-        self.conflict = None;
+        self.decision = None;
+        self.queued_sync = None;
+        self.syncing = false;
         self.uploading = false;
         self.email_avatar = None;
         self.gravatar_for = None;
@@ -476,7 +651,9 @@ impl AccountStore {
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
-        self.conflict = None;
+        self.decision = None;
+        self.queued_sync = None;
+        self.syncing = false;
         self.email_avatar = None;
         self.gravatar_for = None;
         self.server_avatar = None;
@@ -498,8 +675,9 @@ impl AccountStore {
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
-        self.downloading = false;
-        self.conflict = None;
+        self.decision = None;
+        self.queued_sync = None;
+        self.syncing = false;
         self.email_avatar = None;
         self.gravatar_for = None;
         self.server_avatar = None;
@@ -552,7 +730,9 @@ impl AccountStore {
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
-        self.conflict = None;
+        self.decision = None;
+        self.queued_sync = None;
+        self.syncing = false;
         self.email_avatar = None;
         self.gravatar_for = None;
         self.server_avatar = None;
@@ -579,6 +759,10 @@ impl AccountStore {
                 self.persist(cx);
                 self.refresh_server_avatar(cx);
                 self.refresh_email_avatar(cx);
+                // One cloud sync per launch starts here, once the resume
+                // found a live session and the remembered password (if the
+                // user asked to keep it) is back in memory.
+                self.after_signed_in(cx);
             }
             Err(error) if error.is_unreachable() => {
                 // Offline or intranet: not an error, just no cloud today.
@@ -696,7 +880,12 @@ impl AccountStore {
         {
             self.write_sync_password(cx);
         }
-        self.start_next(cx);
+        // A start-up sync waiting at the prompt continues from here.
+        if self.queued_sync.is_some() {
+            self.drive_sync(cx);
+        } else {
+            self.start_next(cx);
+        }
         cx.notify();
     }
 
@@ -1123,8 +1312,7 @@ impl AccountStore {
     }
 
     /// Whether 软件配置 goes into the sync payload. Hosts and credentials
-    /// always sync, so this only leaves the settings document out; the
-    /// groups chosen in `set_cloud_section` are kept for when it is back on.
+    /// always sync, so this only leaves the settings document out.
     pub fn set_cloud_config(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_mut() else {
             return;
@@ -1134,36 +1322,15 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// The groups of 应用设置 the settings document carries: the user's
-    /// choice, or what a fresh account syncs.
+    /// The groups of 应用设置 the settings document carries. The per-group
+    /// picker is gone, so this is the default selection; a choice recorded
+    /// by an older build is still honoured until it is cleared.
     pub fn cloud_sections(&self) -> BTreeSet<ConfigSection> {
         self.profile
             .as_ref()
             .and_then(|profile| profile.cloud_sections.as_ref())
             .map(|sections| sections.iter().copied().collect())
             .unwrap_or_else(ConfigSection::default_selection)
-    }
-
-    /// Take one group in or out of the settings document. The choice is
-    /// local to this account and this computer; it never goes to the cloud.
-    pub fn set_cloud_section(
-        &mut self,
-        section: ConfigSection,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut sections = self.cloud_sections();
-        if enabled {
-            sections.insert(section);
-        } else {
-            sections.remove(&section);
-        }
-        let Some(profile) = self.profile.as_mut() else {
-            return;
-        };
-        profile.cloud_sections = Some(sections.into_iter().collect());
-        self.persist(cx);
-        cx.notify();
     }
 
     /// Turn the mailbox avatar service on or off. Off clears the picture in
@@ -1178,50 +1345,259 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Queue a settings or hosts document for the cloud. Nothing happens
-    /// when signed out: the local document is the only copy, as before.
-    pub fn upload(&mut self, kind: SyncKind, plaintext: Vec<u8>, cx: &mut Context<Self>) {
+    /// Start one cloud sync: compare both documents with the cloud, push
+    /// whichever the cloud does not have, and ask once when the copies
+    /// differ. Used by 「立即同步」 and by the once-per-launch sync.
+    pub fn sync_now(&mut self, settings: Option<Vec<u8>>, hosts: Vec<u8>, cx: &mut Context<Self>) {
         if !self.is_signed_in() {
             return;
         }
-        self.begin_operation();
-        self.pending.push_back(PendingUpload {
-            kind,
-            plaintext,
-            base: None,
-        });
-        self.start_next(cx);
+        self.decision = None;
+        self.queued_sync = Some((settings, hosts));
+        self.drive_sync(cx);
     }
 
-    /// Queue both documents of a manual sync, settings first.
-    pub fn upload_both(&mut self, settings: Vec<u8>, hosts: Vec<u8>, cx: &mut Context<Self>) {
-        if !self.is_signed_in() {
+    /// 暂不同步: forget the comparison; the next sync starts over.
+    pub fn drop_decision(&mut self, cx: &mut Context<Self>) {
+        self.decision = None;
+        cx.notify();
+    }
+
+    /// 云端为主: the workspace applied both documents, so record the versions
+    /// it applied — the next sync starts from there.
+    pub fn adopt_decision(&mut self, cx: &mut Context<Self>) {
+        let Some(decision) = self.decision.take() else {
             return;
+        };
+        if let Some(profile) = self.profile.as_mut() {
+            if let Some(version) = decision.settings_base() {
+                profile.settings_version = Some(version);
+            }
+            if let Some(version) = decision.hosts_base() {
+                profile.hosts_version = Some(version);
+            }
+            profile.sync_stale = false;
+            profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
         }
-        self.begin_operation();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// 本地为主: push the local copies over the versions this sync saw.
+    pub fn overwrite_decision(&mut self, cx: &mut Context<Self>) {
+        let Some(decision) = self.decision.take() else {
+            return;
+        };
+        self.pending.clear();
+        self.batch.clear();
+        if decision.settings.is_some()
+            && let Some(settings) = decision.local_settings.clone()
+        {
+            self.pending.push_back(PendingUpload {
+                kind: SyncKind::Settings,
+                plaintext: settings,
+                base: decision.settings_base(),
+            });
+        }
         self.pending.push_back(PendingUpload {
-            kind: SyncKind::Settings,
-            plaintext: settings,
-            base: None,
+            kind: SyncKind::Hosts,
+            plaintext: decision.local_hosts.clone(),
+            base: decision.hosts_base(),
         });
+        self.persist(cx);
+        self.start_next(cx);
+        cx.notify();
+    }
+
+    /// 合并差异: the workspace merged the cloud copy into the local store and
+    /// rebuilt both documents; push them over the versions this sync saw.
+    pub fn upload_merged(
+        &mut self,
+        settings: Option<Vec<u8>>,
+        hosts: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(decision) = self.decision.take() else {
+            return;
+        };
+        self.pending.clear();
+        self.batch.clear();
+        if let Some(settings) = settings {
+            self.pending.push_back(PendingUpload {
+                kind: SyncKind::Settings,
+                plaintext: settings,
+                base: decision.settings_base(),
+            });
+        }
         self.pending.push_back(PendingUpload {
             kind: SyncKind::Hosts,
             plaintext: hosts,
-            base: None,
+            base: decision.hosts_base(),
         });
+        self.persist(cx);
         self.start_next(cx);
+        cx.notify();
     }
 
-    /// Start a fresh operation unless documents of one are still queued or
-    /// being sent: their results belong to it.
-    fn begin_operation(&mut self) {
-        if self.pending.is_empty() && !self.uploading {
-            self.batch.clear();
+    /// Begin the queued sync when the password and session are in hand; a
+    /// start-up sync stops at the password prompt and resumes from here.
+    fn drive_sync(&mut self, cx: &mut Context<Self>) {
+        if self.syncing || self.uploading || self.decision.is_some() {
+            return;
         }
+        let Some((settings, hosts)) = self.queued_sync.clone() else {
+            return;
+        };
+        let Some(service) = self.services.clone() else {
+            return;
+        };
+        let Some(token) = self.token.clone() else {
+            return;
+        };
+        let Some(password) = self.sync_password.clone() else {
+            cx.emit(AccountEvent::NeedsSyncPassword);
+            return;
+        };
+        let Some(profile) = self.profile.as_ref() else {
+            return;
+        };
+        let salt = profile.sync_salt.clone();
+        if salt.is_empty() {
+            cx.emit(AccountEvent::CloudFailed(UploadError::Other(
+                AccountError::Server(String::new()),
+            )));
+            return;
+        }
+        self.queued_sync = None;
+        self.syncing = true;
+        self.batch.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    sync_documents(service, token, password, salt, settings, hosts)
+                })
+                .await;
+            this.update(cx, |store, cx| store.apply_sync(result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_sync(&mut self, report: SyncReport, cx: &mut Context<Self>) {
+        self.syncing = false;
+        let SyncReport {
+            local_settings,
+            local_hosts,
+            local_empty,
+            mut cloud,
+            uploaded,
+            failures,
+        } = report;
+        for (kind, reply) in &uploaded {
+            self.record_outcome(UploadOutcome::Uploaded(*kind));
+            if let Some(profile) = self.profile.as_mut() {
+                match kind {
+                    SyncKind::Settings => profile.settings_version = Some(reply.version),
+                    SyncKind::Hosts => profile.hosts_version = Some(reply.version),
+                }
+                profile.last_sync_at = Some(if reply.created_at.is_empty() {
+                    chrono::Utc::now().to_rfc3339()
+                } else {
+                    reply.created_at.clone()
+                });
+            }
+        }
+        let settings_side = take_side(&mut cloud, SyncKind::Settings);
+        let hosts_side = take_side(&mut cloud, SyncKind::Hosts);
+        let settings_differ = side_differs(
+            SyncKind::Settings,
+            local_settings.as_deref(),
+            &settings_side,
+        );
+        let hosts_differ = side_differs(SyncKind::Hosts, Some(local_hosts.as_slice()), &hosts_side);
+        let settings_readable = settings_side
+            .as_ref()
+            .is_some_and(|side| side.plaintext.is_some());
+        let hosts_readable = hosts_side
+            .as_ref()
+            .is_some_and(|side| side.plaintext.is_some());
+        // A side that came back identical only needs its version recorded.
+        if !settings_differ
+            && let (Some(profile), Some(side)) = (self.profile.as_mut(), settings_side.as_ref())
+        {
+            profile.settings_version = Some(side.version);
+        }
+        if !hosts_differ
+            && let (Some(profile), Some(side)) = (self.profile.as_mut(), hosts_side.as_ref())
+        {
+            profile.hosts_version = Some(side.version);
+        }
+        // 本地没有连接信息: take the cloud copy without asking. A side that
+        // exists but does not open is the one case still worth a dialog,
+        // since it cannot be applied.
+        let unreadable = [&settings_side, &hosts_side]
+            .into_iter()
+            .flatten()
+            .any(|side| side.plaintext.is_none());
+        if local_empty && !unreadable && (settings_side.is_some() || hosts_side.is_some()) {
+            let settings = settings_side
+                .as_ref()
+                .and_then(|side| side.plaintext.clone());
+            let hosts = hosts_side.as_ref().and_then(|side| side.plaintext.clone());
+            if let Some(profile) = self.profile.as_mut() {
+                if let Some(side) = settings_side.as_ref() {
+                    profile.settings_version = Some(side.version);
+                }
+                if let Some(side) = hosts_side.as_ref() {
+                    profile.hosts_version = Some(side.version);
+                }
+                profile.sync_stale = false;
+                profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+            self.persist(cx);
+            cx.emit(AccountEvent::CloudAdopted { settings, hosts });
+            // The applied copy is the notice; a second "uploaded" summary
+            // beside it would say the same thing twice.
+            self.batch.clear();
+            cx.notify();
+            return;
+        }
+        if settings_differ || hosts_differ {
+            let decision = CloudDecision {
+                settings: settings_differ.then_some(settings_side).flatten(),
+                hosts: hosts_differ.then_some(hosts_side).flatten(),
+                local_settings,
+                local_hosts,
+                local_empty,
+            };
+            self.persist(cx);
+            self.decision = Some(decision.clone());
+            cx.emit(AccountEvent::CloudDecisionReady(decision));
+            cx.notify();
+            return;
+        }
+        // Nothing to ask about: both copies are the same or the cloud was
+        // empty and now has them. Re-sealed with the password in hand.
+        let settings_ok =
+            settings_readable || uploaded.iter().any(|(kind, _)| *kind == SyncKind::Settings);
+        let hosts_ok = hosts_readable || uploaded.iter().any(|(kind, _)| *kind == SyncKind::Hosts);
+        if let Some(profile) = self.profile.as_mut()
+            && settings_ok
+            && hosts_ok
+        {
+            profile.sync_stale = false;
+            profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+        for (kind, error) in failures {
+            self.record_outcome(UploadOutcome::Failed { kind, error });
+        }
+        self.persist(cx);
+        self.finish_upload(cx);
     }
 
     fn start_next(&mut self, cx: &mut Context<Self>) {
-        if self.uploading || self.conflict.is_some() {
+        if self.uploading || self.decision.is_some() {
             return;
         }
         let Some(service) = self.services.clone() else {
@@ -1255,15 +1631,14 @@ impl AccountStore {
             SyncKind::Hosts => profile.hosts_version,
         });
         let kind = pending.kind;
-        let plaintext = pending.plaintext.clone();
+        let plaintext = pending.plaintext;
         self.uploading = true;
         cx.spawn(async move |this, cx| {
-            let uploading = plaintext.clone();
             let result = cx
                 .background_spawn(async move {
                     let key = cloud_sync::derive_key(password.as_str(), &salt)
                         .map_err(|error| AccountError::Server(error.to_string()))?;
-                    let sealed = cloud_sync::seal(&key, &uploading)
+                    let sealed = cloud_sync::seal(&key, &plaintext)
                         .map_err(|error| AccountError::Server(error.to_string()))?;
                     let digest = cloud_sync::sha256_hex(&sealed);
                     service.upload_document(token.as_str(), kind, sealed, &digest, base)
@@ -1271,7 +1646,7 @@ impl AccountStore {
                 .await;
             this.update(cx, |store, cx| {
                 store.uploading = false;
-                store.apply_upload(kind, plaintext, result, cx);
+                store.apply_upload(kind, result, cx);
             })
             .ok();
         })
@@ -1281,7 +1656,6 @@ impl AccountStore {
     fn apply_upload(
         &mut self,
         kind: SyncKind,
-        plaintext: Vec<u8>,
         result: Result<DocumentReply, UploadError>,
         cx: &mut Context<Self>,
     ) {
@@ -1302,20 +1676,10 @@ impl AccountStore {
                 self.record_outcome(UploadOutcome::Uploaded(kind));
                 self.finish_upload(cx);
             }
-            Err(UploadError::Conflict { latest }) => {
-                // The conflict dialog is this operation's one notice; a
-                // summary beside it would say the same thing twice.
-                self.batch.clear();
-                self.conflict = Some(CloudConflict {
-                    kind,
-                    latest,
-                    plaintext,
-                });
-                cx.emit(AccountEvent::CloudConflict(
-                    self.conflict.clone().expect("just set"),
-                ));
-            }
             Err(error) => {
+                // A version conflict here means another device wrote between
+                // the comparison and this upload; the next sync compares
+                // again and asks once.
                 self.record_outcome(UploadOutcome::Failed { kind, error });
                 self.finish_upload(cx);
             }
@@ -1341,6 +1705,9 @@ impl AccountStore {
         }
         let outcomes = std::mem::take(&mut self.batch);
         if outcomes.is_empty() {
+            if self.queued_sync.is_some() {
+                self.drive_sync(cx);
+            }
             return;
         }
         let all_uploaded = outcomes
@@ -1365,107 +1732,10 @@ impl AccountStore {
             self.persist(cx);
         }
         cx.emit(AccountEvent::CloudUploadFinished(outcomes));
-    }
-
-    /// 以本机覆盖云端: send the kept document again, based on the version
-    /// the server reported.
-    pub fn overwrite_conflict(&mut self, cx: &mut Context<Self>) {
-        let Some(conflict) = self.conflict.take() else {
-            return;
-        };
-        self.pending.push_front(PendingUpload {
-            kind: conflict.kind,
-            plaintext: conflict.plaintext,
-            base: Some(conflict.latest.version),
-        });
-        self.start_next(cx);
-        cx.notify();
-    }
-
-    /// 下载云端版本: open the server's document. Settings are handed to the
-    /// workspace to apply; hosts are written beside the database for
-    /// review, never applied behind the user's back.
-    pub fn download_conflict(&mut self, cx: &mut Context<Self>) {
-        if self.downloading {
-            return;
+        // A sync asked for while this queue was busy runs now.
+        if self.queued_sync.is_some() {
+            self.drive_sync(cx);
         }
-        let Some(conflict) = self.conflict.clone() else {
-            return;
-        };
-        let Some(service) = self.services.clone() else {
-            return;
-        };
-        let Some(token) = self.token.clone() else {
-            return;
-        };
-        let Some(password) = self.sync_password.clone() else {
-            cx.emit(AccountEvent::NeedsSyncPassword);
-            return;
-        };
-        let Some(profile) = self.profile.as_ref() else {
-            return;
-        };
-        let salt = profile.sync_salt.clone();
-        let version = conflict.latest.version;
-        let kind = conflict.kind;
-        self.downloading = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let sealed = service.download_document(token.as_str(), kind, version)?;
-                    let key = cloud_sync::derive_key(password.as_str(), &salt)
-                        .map_err(|error| AccountError::Server(error.to_string()))?;
-                    cloud_sync::open(&key, &sealed)
-                        .map_err(|error| AccountError::Server(error.to_string()))
-                })
-                .await;
-            this.update(cx, |store, cx| {
-                store.downloading = false;
-                store.apply_download(kind, version, result, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn apply_download(
-        &mut self,
-        kind: SyncKind,
-        version: i64,
-        result: Result<Vec<u8>, AccountError>,
-        cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(plaintext) => {
-                self.conflict = None;
-                if let Some(profile) = self.profile.as_mut()
-                    && profile.sync_stale
-                {
-                    // It opened with the password in hand, so the cloud copy
-                    // is current after all (another device uploaded it with
-                    // the new password).
-                    profile.sync_stale = false;
-                    self.persist(cx);
-                }
-                match kind {
-                    SyncKind::Settings => cx.emit(AccountEvent::SettingsDownloaded(plaintext)),
-                    SyncKind::Hosts => {
-                        let directory = cloud_dir();
-                        let path = directory.join(format!("hosts-{version}.json"));
-                        let written = std::fs::create_dir_all(&directory)
-                            .and_then(|()| std::fs::write(&path, plaintext));
-                        match written {
-                            Ok(()) => cx.emit(AccountEvent::HostsDownloaded(path)),
-                            Err(error) => cx.emit(AccountEvent::PersistFailed(error.to_string())),
-                        }
-                    }
-                }
-                self.start_next(cx);
-            }
-            Err(error) => cx.emit(AccountEvent::CloudFailed(UploadError::Other(error))),
-        }
-        cx.notify();
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
@@ -1497,6 +1767,37 @@ impl AccountStore {
         let secrets = self.secrets.clone();
         cx.background_spawn(async move {
             let _ = secrets.delete(&SecretRef::AccountToken);
+        })
+        .detach();
+    }
+
+    /// Bring the remembered cloud sync password back from the keychain so
+    /// the start-up sync does not have to ask. The account password is what
+    /// derived the key, so this is the same secret the login just proved.
+    fn after_signed_in(&mut self, cx: &mut Context<Self>) {
+        let remember = self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.remember_sync_password);
+        if !remember || self.sync_password.is_some() {
+            cx.emit(AccountEvent::SignedIn);
+            return;
+        }
+        let secrets = self.secrets.clone();
+        cx.spawn(async move |this, cx| {
+            let password = cx
+                .background_spawn(async move { secrets.get(&SecretRef::AccountSyncPassword) })
+                .await
+                .ok()
+                .flatten();
+            this.update(cx, |store, cx| {
+                if let Some(password) = password {
+                    store.sync_password = Some(password);
+                }
+                cx.emit(AccountEvent::SignedIn);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }

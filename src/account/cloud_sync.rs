@@ -187,6 +187,198 @@ impl SettingsDocument {
     }
 }
 
+/// Whether two documents of one kind say the same thing. Settings compare as
+/// JSON values; hosts compare by meaning, since ids, sort order and the
+/// export time differ between computers.
+pub fn documents_agree(kind: super::service::SyncKind, a: &[u8], b: &[u8]) -> bool {
+    match kind {
+        super::service::SyncKind::Settings => {
+            match (
+                serde_json::from_slice::<Value>(a),
+                serde_json::from_slice::<Value>(b),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        super::service::SyncKind::Hosts => hosts_documents_agree(a, b),
+    }
+}
+
+/// Whether the hosts document has neither a host nor a group.
+pub fn hosts_document_is_empty(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let count = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    count("hosts") == 0 && count("groups") == 0
+}
+
+/// Compare two hosts documents without minding this computer's ids.
+pub fn hosts_documents_agree(a: &[u8], b: &[u8]) -> bool {
+    let (Ok(a), Ok(b)) = (
+        serde_json::from_slice::<Value>(a),
+        serde_json::from_slice::<Value>(b),
+    ) else {
+        return a == b;
+    };
+    hosts_shape(&a) == hosts_shape(&b)
+}
+
+/// The hosts document as the portable archive the import already knows how
+/// to merge into a store.
+pub fn hosts_archive(bytes: &[u8]) -> Result<shellrs_hosts::portable::Archive, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if value.get("format").and_then(Value::as_str) != Some(HOSTS_FORMAT) {
+        return Err("not a ShellAs hosts document".to_owned());
+    }
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let groups = value
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|group| shellrs_hosts::portable::ArchivedGroup {
+            id: group
+                .get("id")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+                .to_string(),
+            name: text(group, "name"),
+            parent: group
+                .get("parent")
+                .and_then(Value::as_i64)
+                .map(|id| id.to_string()),
+        })
+        .collect();
+    let hosts = value
+        .get("hosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|host| shellrs_hosts::portable::ArchivedHost {
+            name: text(host, "name"),
+            address: text(host, "address"),
+            port: host.get("port").and_then(Value::as_u64).unwrap_or(22) as u16,
+            user: text(host, "user"),
+            auth: text(host, "auth"),
+            key_path: None,
+            private_key: None,
+            passphrase: None,
+            password: None,
+            os: host.get("os").and_then(Value::as_str).map(str::to_owned),
+            notes: text(host, "notes"),
+            group: host
+                .get("group")
+                .and_then(Value::as_i64)
+                .map(|id| id.to_string()),
+        })
+        .collect();
+    Ok(shellrs_hosts::portable::Archive { groups, hosts })
+}
+
+/// Hosts and groups reduced to what actually differs between computers.
+fn hosts_shape(value: &Value) -> (Vec<String>, Vec<String>) {
+    let groups: Vec<(i64, String, Option<i64>)> = value
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            Some((
+                group.get("id").and_then(Value::as_i64)?,
+                group
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                group.get("parent").and_then(Value::as_i64),
+            ))
+        })
+        .collect();
+    let mut paths = std::collections::HashMap::new();
+    for (id, _, _) in &groups {
+        resolve_group(*id, &groups, &mut paths, 0);
+    }
+    let mut group_paths: Vec<String> = paths.values().cloned().collect();
+    group_paths.sort();
+    let mut hosts: Vec<String> = value
+        .get("hosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|host| {
+            let text = |key: &str| {
+                host.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let group = host
+                .get("group")
+                .and_then(Value::as_i64)
+                .and_then(|id| paths.get(&id).cloned())
+                .unwrap_or_default();
+            [
+                text("name"),
+                text("protocol"),
+                text("address"),
+                host.get("port")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(22)
+                    .to_string(),
+                text("user"),
+                text("auth"),
+                text("os"),
+                text("notes"),
+                group,
+            ]
+            .join("\u{1f}")
+        })
+        .collect();
+    hosts.sort();
+    (group_paths, hosts)
+}
+
+fn resolve_group(
+    id: i64,
+    groups: &[(i64, String, Option<i64>)],
+    paths: &mut std::collections::HashMap<i64, String>,
+    depth: usize,
+) -> String {
+    if let Some(path) = paths.get(&id) {
+        return path.clone();
+    }
+    let Some((_, name, parent)) = groups.iter().find(|(group, _, _)| *group == id) else {
+        return String::new();
+    };
+    let path = match parent {
+        Some(parent) if depth < 32 => {
+            let prefix = resolve_group(*parent, groups, paths, depth + 1);
+            if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        }
+        _ => name.clone(),
+    };
+    paths.insert(id, path.clone());
+    path
+}
+
 /// The hosts document: the hosts and groups as data, without credentials,
 /// keys or any other secret. A cloud copy is for review and backup here;
 /// the sync core's device files remain the way hosts travel between
@@ -329,5 +521,84 @@ mod tests {
                 path: std::path::PathBuf::from("/local"),
             })
         );
+    }
+
+    fn hosts_json(hosts: Value, groups: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "format": HOSTS_FORMAT,
+            "version": HOSTS_VERSION,
+            "exported_at": "2026-11-26T00:00:00Z",
+            "hosts": hosts,
+            "groups": groups,
+        }))
+        .unwrap()
+    }
+
+    fn host(id: i64, name: &str, port: u16, group: Option<i64>) -> Value {
+        json!({
+            "id": id,
+            "public_id": format!("p-{id}"),
+            "name": name,
+            "protocol": "ssh",
+            "address": "example.test",
+            "port": port,
+            "user": "root",
+            "auth": "password",
+            "credential": null,
+            "group": group,
+            "notes": "",
+            "sort_order": id,
+            "os": null,
+            "directory_follow": false,
+        })
+    }
+
+    fn group(id: i64, name: &str, parent: Option<i64>) -> Value {
+        json!({"id": id, "name": name, "parent": parent, "sort_order": id})
+    }
+
+    #[test]
+    fn hosts_from_two_computers_compare_by_meaning() {
+        let here = hosts_json(
+            json!([host(1, "web", 22, Some(1))]),
+            json!([group(1, "生产", None)]),
+        );
+        // Another computer numbers things differently; the content is the
+        // same, export time included on purpose to prove it is ignored.
+        let there = hosts_json(
+            json!([host(9, "web", 22, Some(7))]),
+            json!([group(7, "生产", None)]),
+        );
+        assert!(super::hosts_documents_agree(&here, &there));
+
+        let changed = hosts_json(
+            json!([host(1, "web", 2222, Some(1))]),
+            json!([group(1, "生产", None)]),
+        );
+        assert!(!super::hosts_documents_agree(&here, &changed));
+    }
+
+    #[test]
+    fn an_empty_hosts_document_is_recognized() {
+        let empty = hosts_json(json!([]), json!([]));
+        assert!(super::hosts_document_is_empty(&empty));
+        let with_group = hosts_json(json!([]), json!([group(1, "生产", None)]));
+        assert!(!super::hosts_document_is_empty(&with_group));
+        assert!(!super::hosts_document_is_empty(b"not json"));
+    }
+
+    #[test]
+    fn a_cloud_hosts_document_becomes_a_portable_archive() {
+        let bytes = hosts_json(
+            json!([host(3, "web", 22, Some(2))]),
+            json!([group(1, "生产", None), group(2, "华东", Some(1)),]),
+        );
+        let archive = super::hosts_archive(&bytes).unwrap();
+        assert_eq!(archive.hosts.len(), 1);
+        assert_eq!(archive.hosts[0].name, "web");
+        assert_eq!(archive.hosts[0].port, 22);
+        assert_eq!(archive.hosts[0].group.as_deref(), Some("2"));
+        assert_eq!(archive.groups.len(), 2);
+        assert_eq!(archive.groups[1].parent.as_deref(), Some("1"));
     }
 }

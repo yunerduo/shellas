@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui_kit::component::{
-    ActiveTheme as _, Root, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Root, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
-    dialog::{DialogButtonProps, DialogFooter},
+    dialog::{DialogButtonProps, DialogClose, DialogFooter},
     dock::{DockArea, DockEvent, DockLayout, DockPlacement, PanelId, TabGroup, panel_handle},
     form::{Field, Form},
     h_flex,
@@ -25,7 +25,7 @@ use super::front::follow_focus;
 use crate::account::{
     AccountEvent, AccountStore, HttpAccountService, LoginMode, ProfileChange, SyncKind,
     UploadOutcome, account_error, cloud_sync, open_change_email_dialog,
-    open_change_password_dialog, open_login_dialog, open_nickname_dialog, open_sync_content_dialog,
+    open_change_password_dialog, open_login_dialog, open_nickname_dialog,
     open_sync_password_dialog, upload_error,
 };
 use crate::analytics::{Analytics, AnalyticsServices, Counter};
@@ -33,7 +33,8 @@ use crate::app::ExplorerDispatch as _;
 use crate::app::{
     CenterTab, ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, ClearTerminal,
     CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal, CloseSettings, CloseTabs,
-    CloseTerminal, CollapseAllGroups, ConnectGroup, ConnectHost, ConnectHosts, CopyAgentSkill,
+    CloseTerminal, CloudConfirmOverwrite, CloudKeepBoth, CloudMerge, CloudTakeCloud,
+    CloudTakeLocal, CollapseAllGroups, ConnectGroup, ConnectHost, ConnectHosts, CopyAgentSkill,
     CopyHostAddress, CopyHostAddresses, CopyHostId, CopyHostIds, CopyTerminal, DeleteGroup,
     DeleteHost, DeleteHosts, DisconnectTerminal, DismissTerminalFind, DuplicateHost,
     DuplicateHosts, DuplicateTerminal, EditAccountNickname, EditHost, ExpandAllGroups,
@@ -41,13 +42,13 @@ use crate::app::{
     FindPreviousInTerminal, FocusSearch, InstallAgentSkill, InstallCliCommand, MaximizeWindow,
     MoveHostNode, NewChildGroup, NewGroup, NewHost, NewHostInGroup, NewLocalTerminal,
     NewTemporaryConnection, OpenAccountSettings, OpenExplorer, OpenExplorerHosts, OpenSettings,
-    OpenSyncContent, PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration,
-    RegisterAccount, RemoveAccountAvatar, RemoveAgentSkill, RemoveCliCommand, RenameExplorer,
-    RenameGroup, RenameTerminal, RestartLocalTerminal, RestoreWindow, SelectAllTerminal, SendBreak,
-    SetCloudConfig, SetCloudSync, SetFileSizeFormat, SetRememberSyncPassword, ShowOrHideApp,
-    SignInAccount, SignOutAccount, ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel,
-    ToggleTheme, ToolKind, UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn,
-    ZoomTerminalOut, ZoomTerminalReset,
+    PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration, RegisterAccount,
+    RemoveAccountAvatar, RemoveAgentSkill, RemoveCliCommand, RenameExplorer, RenameGroup,
+    RenameTerminal, RestartLocalTerminal, RestoreWindow, SelectAllTerminal, SendBreak,
+    SetCloudSync, SetFileSizeFormat, SetRememberSyncPassword, ShowOrHideApp, SignInAccount,
+    SignOutAccount, ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind,
+    UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut,
+    ZoomTerminalReset,
 };
 use crate::assistant::panel::AssistantPanel;
 use crate::cli::{CliIntegration, CliServer, IntegrationPaths, SshCliBackend};
@@ -233,6 +234,9 @@ pub struct Workspace {
     /// The version whose update dialog was opened on its own. It is
     /// announced once; closing the dialog is an answer.
     pub(super) announced_update: Option<String>,
+    /// The once-per-launch cloud sync has been started (or skipped because
+    /// cloud sync is off), so a later resume event does not start another.
+    startup_cloud_sync: bool,
     /// 同步. Without services in UI tests, so it never reaches a folder
     /// unless a test hands it a store.
     pub(super) sync: Entity<SyncService>,
@@ -785,6 +789,7 @@ impl Workspace {
             locked_links: Vec::new(),
             updater,
             announced_update: None,
+            startup_cloud_sync: false,
             sync,
             analytics: None,
             local_terminal_provider,
@@ -1728,26 +1733,6 @@ impl Workspace {
             .update(cx, |account, cx| account.set_cloud_sync(enabled, cx));
     }
 
-    fn on_set_cloud_config(
-        &mut self,
-        action: &SetCloudConfig,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let enabled = action.enabled;
-        self.account
-            .update(cx, |account, cx| account.set_cloud_config(enabled, cx));
-    }
-
-    fn on_open_sync_content(
-        &mut self,
-        _: &OpenSyncContent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        open_sync_content_dialog(self.account.clone(), window, cx);
-    }
-
     fn on_set_remember_sync_password(
         &mut self,
         action: &SetRememberSyncPassword,
@@ -1766,24 +1751,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_cloud_sync(window, cx);
+    }
+
+    /// Build both documents and hand them to the store, which compares them
+    /// with the cloud and asks at most once. 立即同步 and the start-up sync
+    /// both come through here.
+    fn start_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let include_config = self.account.read(cx).snapshot().cloud_config;
         let hosts = cloud_sync::hosts_document(self.store.read(cx));
-        if !include_config {
-            self.account
-                .update(cx, |account, cx| account.upload(SyncKind::Hosts, hosts, cx));
-            return;
-        }
-        let sections = self.account.read(cx).cloud_sections();
-        let settings =
+        let settings = if include_config {
+            let sections = self.account.read(cx).cloud_sections();
             match cloud_sync::settings_document(&self.settings.read(cx).settings(), &sections) {
-                Ok(document) => document,
+                Ok(document) => Some(document),
                 Err(error) => {
                     window.push_notification(Notification::error(error), cx);
                     return;
                 }
-            };
+            }
+        } else {
+            None
+        };
         self.account
-            .update(cx, |account, cx| account.upload_both(settings, hosts, cx));
+            .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
     }
 
     fn on_change_account_avatar(
@@ -1921,33 +1911,22 @@ impl Workspace {
             AccountEvent::CloudFailed(error) => {
                 window.push_notification(Notification::error(upload_error(error)), cx);
             }
-            AccountEvent::CloudConflict(conflict) => {
-                self.on_cloud_conflict(conflict, window, cx);
+            AccountEvent::CloudDecisionReady(decision) => {
+                self.on_cloud_decision(decision, window, cx);
             }
-            AccountEvent::SettingsDownloaded(bytes) => {
-                match cloud_sync::read_settings_document(bytes) {
-                    Ok(document) => {
-                        self.settings.update(cx, |store, cx| {
-                            store.update(|current| document.apply_to(current), cx)
-                        });
-                        window.push_notification(
-                            Notification::success(t!("account.notify.settings_downloaded")),
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        window.push_notification(Notification::error(error), cx);
-                    }
+            AccountEvent::CloudAdopted { settings, hosts } => {
+                self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), true, window, cx);
+            }
+            AccountEvent::SignedIn => {
+                // One sync per launch. With cloud sync off the switch is
+                // the user's answer, so nothing is started or said.
+                if self.startup_cloud_sync {
+                    return;
                 }
-            }
-            AccountEvent::HostsDownloaded(path) => {
-                window.push_notification(
-                    Notification::info(t!(
-                        "account.notify.hosts_downloaded",
-                        path = path.display().to_string()
-                    )),
-                    cx,
-                );
+                self.startup_cloud_sync = true;
+                if self.account.read(cx).snapshot().cloud_sync {
+                    self.start_cloud_sync(window, cx);
+                }
             }
             // 改密码 signs this computer out; 改邮箱 keeps it signed in. The
             // dialogs have already closed, so the outcome is said here.
@@ -1984,63 +1963,283 @@ impl Workspace {
         }
     }
 
-    /// 云端有更新的版本: keep the local copy, take the cloud one, or decide
-    /// later. The dialog's own buttons are the only way out; nothing is
-    /// overwritten until one is chosen.
-    fn on_cloud_conflict(
+    /// 本地与云端不一致: one dialog for both documents, with the four
+    /// answers the user asked for. The buttons only dispatch; the handlers
+    /// below read the stored decision, so nothing happens unless one is
+    /// chosen.
+    fn on_cloud_decision(
         &mut self,
-        conflict: &crate::account::CloudConflict,
+        decision: &crate::account::CloudDecision,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = match conflict.kind {
-            SyncKind::Settings => t!("account.kind.settings"),
-            SyncKind::Hosts => t!("account.kind.hosts"),
+        let mut kinds: Vec<String> = Vec::new();
+        if decision.settings.is_some() {
+            kinds.push(t!("account.kind.settings").to_string());
+        }
+        if decision.hosts.is_some() {
+            kinds.push(t!("account.kind.hosts").to_string());
+        }
+        let kinds = match kinds.as_slice() {
+            [only] => only.clone(),
+            [first, second] => t!(
+                "account.sync_conflict.kind_join",
+                first = first.clone(),
+                second = second.clone()
+            )
+            .to_string(),
+            _ => String::new(),
         };
-        let account = self.account.clone();
+        let unreadable = decision.unreadable();
+        let warning = cx.theme().warning;
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title(t!("account.conflict.title"))
+                .title(t!("account.sync_conflict.title"))
                 .overlay_closable(true)
-                .child(t!("account.conflict.description", kind = kind))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(t!(
+                            "account.sync_conflict.description",
+                            kinds = kinds.clone()
+                        ))
+                        .when(unreadable, |view| {
+                            view.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(warning)
+                                    .child(t!("account.sync_conflict.unreadable")),
+                            )
+                        }),
+                )
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("account-conflict-cancel")
+                            Button::new("account-conflict-later")
                                 .ghost()
-                                .label(t!("account.conflict.later"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("account-conflict-download")
-                                .outline()
-                                .label(t!("account.conflict.download"))
-                                .on_click({
-                                    let account = account.clone();
-                                    move |_, window, cx| {
-                                        account.update(cx, |account, cx| {
-                                            account.download_conflict(cx)
-                                        });
-                                        window.close_dialog(cx);
-                                    }
+                                .label(t!("account.sync_conflict.later"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CloudKeepBoth), cx);
+                                    window.close_dialog(cx);
                                 }),
                         )
                         .child(
-                            Button::new("account-conflict-overwrite")
+                            Button::new("account-conflict-cloud")
+                                .outline()
+                                .disabled(unreadable)
+                                .label(t!("account.sync_conflict.cloud"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CloudTakeCloud), cx);
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("account-conflict-merge")
+                                .outline()
+                                .disabled(unreadable)
+                                .label(t!("account.sync_conflict.merge"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CloudMerge), cx);
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("account-conflict-local")
                                 .primary()
-                                .label(t!("account.conflict.overwrite"))
-                                .on_click({
-                                    let account = account.clone();
-                                    move |_, window, cx| {
-                                        account.update(cx, |account, cx| {
-                                            account.overwrite_conflict(cx)
-                                        });
-                                        window.close_dialog(cx);
-                                    }
+                                .label(t!("account.sync_conflict.local"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CloudTakeLocal), cx);
+                                    window.close_dialog(cx);
                                 }),
                         ),
                 )
         });
+    }
+
+    fn on_cloud_take_cloud(
+        &mut self,
+        _: &CloudTakeCloud,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(decision) = self.account.read(cx).decision().cloned() else {
+            return;
+        };
+        let settings = decision
+            .settings
+            .as_ref()
+            .and_then(|side| side.plaintext.clone());
+        let hosts = decision
+            .hosts
+            .as_ref()
+            .and_then(|side| side.plaintext.clone());
+        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), true, window, cx) {
+            return;
+        }
+        self.account
+            .update(cx, |account, cx| account.adopt_decision(cx));
+    }
+
+    fn on_cloud_merge(&mut self, _: &CloudMerge, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(decision) = self.account.read(cx).decision().cloned() else {
+            return;
+        };
+        let settings = decision
+            .settings
+            .as_ref()
+            .and_then(|side| side.plaintext.clone());
+        let hosts = decision
+            .hosts
+            .as_ref()
+            .and_then(|side| side.plaintext.clone());
+        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), false, window, cx) {
+            return;
+        }
+        // The merged store is what goes back up, over the versions this
+        // sync compared with.
+        let hosts = cloud_sync::hosts_document(self.store.read(cx));
+        let settings = if decision.local_settings.is_some() {
+            let sections = self.account.read(cx).cloud_sections();
+            match cloud_sync::settings_document(&self.settings.read(cx).settings(), &sections) {
+                Ok(document) => Some(document),
+                Err(error) => {
+                    window.push_notification(Notification::error(error), cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.account
+            .update(cx, |account, cx| account.upload_merged(settings, hosts, cx));
+    }
+
+    fn on_cloud_take_local(
+        &mut self,
+        _: &CloudTakeLocal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account.read(cx).decision().is_none() {
+            return;
+        }
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(t!("account.sync_conflict.confirm_title"))
+                .overlay_closable(true)
+                .child(t!("account.sync_conflict.confirm_description"))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().trigger(|button| button.label(t!("common.cancel"))),
+                        )
+                        .child(
+                            Button::new("account-conflict-confirm")
+                                .primary()
+                                .label(t!("account.sync_conflict.confirm"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CloudConfirmOverwrite), cx);
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn on_cloud_confirm_overwrite(
+        &mut self,
+        _: &CloudConfirmOverwrite,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.account
+            .update(cx, |account, cx| account.overwrite_decision(cx));
+    }
+
+    fn on_cloud_keep_both(&mut self, _: &CloudKeepBoth, _: &mut Window, cx: &mut Context<Self>) {
+        self.account
+            .update(cx, |account, cx| account.drop_decision(cx));
+    }
+
+    /// 云端为主 or 合并差异: put the cloud documents on this computer.
+    /// `replace` clears the saved hosts first; merge only adds the ones this
+    /// computer does not have. Returns whether every part applied.
+    fn apply_cloud_copy(
+        &mut self,
+        settings: Option<&[u8]>,
+        hosts: Option<&[u8]>,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(bytes) = settings
+            && let Err(error) = self.apply_settings_bytes(bytes, cx)
+        {
+            window.push_notification(Notification::error(error), cx);
+            return false;
+        }
+        if let Some(bytes) = hosts {
+            let result = if replace {
+                self.replace_hosts_bytes(bytes, cx)
+            } else {
+                self.merge_hosts_bytes(bytes, cx)
+            };
+            if let Err(error) = result {
+                window.push_notification(Notification::error(error), cx);
+                return false;
+            }
+        }
+        let notification = if replace {
+            t!("account.notify.cloud_applied")
+        } else {
+            t!("account.notify.cloud_merged")
+        };
+        window.push_notification(Notification::success(notification), cx);
+        true
+    }
+
+    fn apply_settings_bytes(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let document = cloud_sync::read_settings_document(bytes).map_err(SharedString::from)?;
+        self.settings.update(cx, |store, cx| {
+            store.update(|current| document.apply_to(current), cx)
+        });
+        Ok(())
+    }
+
+    fn replace_hosts_bytes(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let archive = cloud_sync::hosts_archive(bytes).map_err(SharedString::from)?;
+        self.store.update(cx, |store, cx| {
+            let groups: Vec<_> = store.groups().iter().map(|group| group.id).collect();
+            for id in groups {
+                store.remove_group(id, cx);
+            }
+            let hosts: Vec<_> = store.hosts().iter().map(|host| host.id).collect();
+            for id in hosts {
+                store.remove(id, cx);
+            }
+            crate::host::apply_import(store, &archive, cx);
+        });
+        Ok(())
+    }
+
+    fn merge_hosts_bytes(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let archive = cloud_sync::hosts_archive(bytes).map_err(SharedString::from)?;
+        self.store.update(cx, |store, cx| {
+            crate::host::apply_import(store, &archive, cx);
+        });
+        Ok(())
     }
 
     fn on_install_cli_command(
@@ -3723,8 +3922,6 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_register_account))
             .on_action(cx.listener(Self::on_sign_out_account))
             .on_action(cx.listener(Self::on_set_cloud_sync))
-            .on_action(cx.listener(Self::on_set_cloud_config))
-            .on_action(cx.listener(Self::on_open_sync_content))
             .on_action(cx.listener(Self::on_set_remember_sync_password))
             .on_action(cx.listener(Self::on_upload_cloud_sync_now))
             .on_action(cx.listener(Self::on_change_account_avatar))
@@ -3732,6 +3929,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_edit_account_nickname))
             .on_action(cx.listener(Self::on_change_account_password))
             .on_action(cx.listener(Self::on_change_account_email))
+            .on_action(cx.listener(Self::on_cloud_take_cloud))
+            .on_action(cx.listener(Self::on_cloud_merge))
+            .on_action(cx.listener(Self::on_cloud_take_local))
+            .on_action(cx.listener(Self::on_cloud_keep_both))
+            .on_action(cx.listener(Self::on_cloud_confirm_overwrite))
             .on_action(cx.listener(Self::on_install_cli_command))
             .on_action(cx.listener(Self::on_remove_cli_command))
             .on_action(cx.listener(Self::on_install_agent_skill))

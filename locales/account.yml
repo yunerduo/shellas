@@ -359,12 +359,12 @@ account.notify.upload.failed:
 account.notify.upload.join:
   zh-CN: "%{first}；%{second}"
   en: "%{first}; %{second}"
-account.notify.settings_downloaded:
-  zh-CN: 已应用云端的设置。
-  en: The cloud settings are now in use.
-account.notify.hosts_downloaded:
-  zh-CN: 云端主机列表已保存到 %{path}，可在这里查看。
-  en: The cloud hosts were saved to %{path} for review.
+account.notify.cloud_applied:
+  zh-CN: 已按云端内容同步到本机。
+  en: The cloud copy is now in use on this computer.
+account.notify.cloud_merged:
+  zh-CN: 已把云端的连接合并进来，并同步回云端。
+  en: The cloud's connections were merged in and synced back.
 account.notify.phone_not_applied:
   zh-CN: 账号已创建，但手机号暂未生效。可以之后再补。
   en: The account was created, but the phone number did not take effect. You can add it later.
@@ -384,21 +384,41 @@ account.notify.avatar_removal_failed:
   zh-CN: 头像没有删掉：%{error}
   en: "The picture was not removed: %{error}"
 
-account.conflict.title:
-  zh-CN: 云端有更新的版本
-  en: A newer version is in the cloud
-account.conflict.description:
-  zh-CN: 云端已有更新的%{kind}。要用哪一份？
-  en: The cloud already has a newer %{kind}. Which one should be kept?
-account.conflict.later:
-  zh-CN: 稍后处理
-  en: Later
-account.conflict.download:
-  zh-CN: 下载云端版本
-  en: Download the cloud version
-account.conflict.overwrite:
-  zh-CN: 以本机覆盖云端
-  en: Overwrite the cloud with this computer
+account.sync_conflict.kind_join:
+  zh-CN: "%{first}、%{second}"
+  en: "%{first} and %{second}"
+
+# 本地与云端不一致: one dialog decides both documents.
+account.sync_conflict.title:
+  zh-CN: 本地与云端不一致
+  en: This computer and the cloud differ
+account.sync_conflict.description:
+  zh-CN: 以下内容两边不一样：%{kinds}。要保留哪一份？
+  en: "These differ: %{kinds}. Which should be kept?"
+account.sync_conflict.unreadable:
+  zh-CN: 云端有一份是用旧密码加密的，暂时只能用本机覆盖。
+  en: Part of the cloud was sealed with an older password, so only this computer's copy can be used.
+account.sync_conflict.cloud:
+  zh-CN: 云端为主
+  en: Cloud wins
+account.sync_conflict.merge:
+  zh-CN: 合并差异
+  en: Merge
+account.sync_conflict.local:
+  zh-CN: 本地为主
+  en: This computer wins
+account.sync_conflict.later:
+  zh-CN: 暂不同步
+  en: Not now
+account.sync_conflict.confirm_title:
+  zh-CN: 覆盖云端？
+  en: Overwrite the cloud?
+account.sync_conflict.confirm_description:
+  zh-CN: 云端的设置与主机将换成这台电脑的内容，其他设备下次同步会看到它们。
+  en: The cloud copies of settings and hosts will become this computer's, and other devices will see them on their next sync.
+account.sync_conflict.confirm:
+  zh-CN: 覆盖云端
+  en: Overwrite
 
 account.sync_password.title:
   zh-CN: 输入同步密码
@@ -514,32 +534,14 @@ settings.account.sync_now:
   zh-CN: 立即同步
   en: Sync now
 settings.account.sync_now_description:
-  zh-CN: 用本机的设置与主机更新云端。
-  en: Update the cloud with this computer's settings and hosts.
-settings.account.group.sync_content:
-  zh-CN: 同步内容
-  en: What syncs
-settings.account.sync_content_summary:
-  zh-CN: 包含界面、终端、SFTP、通知、窗口与应用锁、隐私、AI 助手等软件设置。主机与凭据始终同步，不受这个开关影响。
-  en: Covers software settings such as the interface, terminal, SFTP, notifications, window and app lock, privacy and the AI assistant. Hosts and credentials always sync, whatever this switch says.
+  zh-CN: 在本地与云端之间同步设置与主机；不一致时先问你怎么处理。
+  en: Sync settings and hosts between this computer and the cloud; when they differ, you choose what wins.
 settings.account.sync_config:
   zh-CN: 同步软件配置
   en: Sync software settings
-settings.account.sync_config_on:
-  zh-CN: 已选择 %{count} 组
-  en: "%{count} selected"
-settings.account.sync_config_off:
-  zh-CN: 已关闭：只同步主机与凭据，勾选保留
-  en: "Off: only hosts and credentials sync; your choices are kept"
-settings.account.choose_sync_content:
-  zh-CN: 选择同步内容
-  en: Choose what syncs
-settings.account.sync_content_title:
-  zh-CN: 选择同步内容
-  en: Choose what syncs
-settings.account.sync_content_description:
-  zh-CN: 只上传勾选的项。同步连接信息、背景图和这份勾选本身不会上传。
-  en: Only the groups you check are uploaded. The sync connection, background pictures and this choice itself never leave this computer.
+settings.account.sync_config_description:
+  zh-CN: 把界面、终端、通知、窗口等软件配置一起同步。主机与分组始终同步。
+  en: Include software settings such as the interface, terminal, notifications and window. Hosts and groups always sync.
 settings.account.sync_section.appearance:
   zh-CN: 外观与主题
   en: Appearance and theme
@@ -619,8 +621,8 @@ settings.account.sync_section.assistant_description:
   zh-CN: 模型服务选择；API 密钥仍在系统钥匙串。
   en: The model service; the API key stays in the system keychain.
 settings.account.upload_now:
-  zh-CN: 立即上传
-  en: Upload now
+  zh-CN: 立即同步
+  en: Sync now
 settings.account.last_sync:
   zh-CN: 上次同步：%{at}
   en: Last synced %{at}

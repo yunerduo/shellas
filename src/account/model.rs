@@ -38,12 +38,11 @@ pub struct AccountProfile {
     pub cloud_sync: bool,
     /// Whether 软件配置 goes into the cloud settings document. Hosts and
     /// credentials always sync; turning this off only leaves the settings
-    /// document out, and `cloud_sections` keeps the choice for when it comes
-    /// back on.
+    /// document out.
     pub cloud_config: bool,
-    /// Which groups of 应用设置 the cloud settings document carries. `None`
-    /// until the user changes the choice, and then what a fresh account
-    /// syncs; an empty list is the user unchecking every group.
+    /// What an older build recorded from the per-group 同步内容 picker. It
+    /// is still honoured when present, but current builds no longer write
+    /// it: the settings document carries the default selection.
     pub cloud_sections: Option<Vec<ConfigSection>>,
     /// Whether the cloud sync password is kept in the keychain. Off by
     /// default: it stays in memory for the session only.

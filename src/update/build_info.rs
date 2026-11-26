@@ -25,10 +25,10 @@ pub const APPLE_TEAM_ID: Option<&str> = option_env!("SHELLAS_APPLE_TEAM_ID");
 pub const RELEASES_API: &str = "https://shellas.agree.host/update/v1/{channel}.json";
 
 /// The project page.
-pub const WEBSITE: &str = "https://github.com/yunerduo/shell-rs";
+pub const WEBSITE: &str = "https://github.com/yunerduo/shellas";
 
 /// Where a person downloads the app by hand.
-pub const DOWNLOAD_PAGE: &str = "https://github.com/yunerduo/shell-rs/releases";
+pub const DOWNLOAD_PAGE: &str = "https://github.com/yunerduo/shellas/releases";
 
 /// What each version changed: the releases page carries every changelog,
 /// in the language it was written in.
