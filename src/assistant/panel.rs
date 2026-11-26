@@ -17,7 +17,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
+    scroll::{ScrollableElement as _, Scrollbar},
     text::TextView,
     v_flex,
 };
@@ -4585,13 +4585,11 @@ impl AssistantPanel {
                 )
             })
             // On the wrapper, which does not scroll: on the list the bar
-            // would scroll away with the messages. Always visible, so the
-            // conversation can be dragged without hunting for the bar.
-            .child(
-                Scrollbar::vertical(&self.scroll)
-                    .id("assistant-scrollbar")
-                    .mode(ScrollbarMode::Always),
-            )
+            // would scroll away with the messages. The show mode is the
+            // theme's, as on every other panel: shown while hovering or
+            // scrolling, absent while the conversation fits, and faded out
+            // after the pointer leaves.
+            .child(Scrollbar::vertical(&self.scroll).id("assistant-scrollbar"))
             .into_any_element()
     }
 
