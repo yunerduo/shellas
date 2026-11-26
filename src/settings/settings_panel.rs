@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, ThemeMode,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeMode,
     button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     group_box::GroupBoxVariant,
@@ -21,10 +21,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    ABOUT_KEEPSAKE, CatalogIcon, CenterTab, CheckForUpdates, CloseSettings, CopyAgentSkill,
-    CopyBridgePath, DownloadUpdate, InstallAgentSkill, InstallBridge, InstallCliCommand,
-    OpenDownloadPage, OpenWebsite, RefreshCliIntegration, RemoveAgentSkill, RemoveBridge,
-    RemoveCliCommand, ShowUpdate,
+    ABOUT_BANNER, ABOUT_KEEPSAKE, CatalogIcon, CenterTab, CheckForUpdates, CloseSettings,
+    CopyAgentSkill, CopyBridgePath, DownloadUpdate, InstallAgentSkill, InstallBridge,
+    InstallCliCommand, OpenDownloadPage, OpenWebsite, RefreshCliIntegration, RemoveAgentSkill,
+    RemoveBridge, RemoveCliCommand, ShowUpdate,
 };
 use crate::bridge::{BridgeClient, BridgeIntegration, BridgeStatus};
 use crate::cli::{AgentKind, BinaryStatus, CliIntegration, IntegrationStatus, SkillStatus};
@@ -267,41 +267,32 @@ impl Panel for SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
-        let about_ix = CATEGORIES.len() - 1;
-        // 关于 的页脚 is a strip of its own, below the page, not a setting
-        // group: a group would draw the card it is meant not to have.
-        let show_footer = self.shown_category.get() == about_ix && crate::i18n::locale() == "zh-CN";
-        let app: &App = cx;
-        v_flex()
+        div()
             .id("settings")
             .test_support()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(app.theme().background)
-            .text_color(app.theme().foreground)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .child(
-                div().flex_1().min_h_0().child(
-                    Settings::new("settings-categories")
-                        .small()
-                        // Split geometry is an API boundary that takes `Pixels`.
-                        .sidebar_width(px(200.))
-                        .with_group_variant(GroupBoxVariant::Outline)
-                        // Used only when the tab comes back and `Settings`
-                        // starts over.
-                        .default_selected_index(SelectIndex {
-                            page_ix: self.shown_category.get(),
-                            group_ix: None,
-                        })
-                        .pages(
-                            CATEGORIES
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, category)| category.page(ix, self, weak.clone(), app)),
-                        ),
-                ),
+                Settings::new("settings-categories")
+                    .small()
+                    // Split geometry is an API boundary that takes `Pixels`.
+                    .sidebar_width(px(200.))
+                    .with_group_variant(GroupBoxVariant::Outline)
+                    // Used only when the tab comes back and `Settings`
+                    // starts over.
+                    .default_selected_index(SelectIndex {
+                        page_ix: self.shown_category.get(),
+                        group_ix: None,
+                    })
+                    .pages(
+                        CATEGORIES
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, category)| category.page(ix, self, cx)),
+                    ),
             )
-            .when(show_footer, |this| this.child(keepsake_footer(app)))
     }
 }
 
@@ -379,28 +370,14 @@ const CATEGORIES: [Category; 11] = [
 
 impl Category {
     /// The page of the category at `ix` in `CATEGORIES`.
-    fn page(
-        &self,
-        ix: usize,
-        panel: &SettingsPanel,
-        weak: WeakEntity<SettingsPanel>,
-        cx: &App,
-    ) -> SettingPage {
+    fn page(&self, ix: usize, panel: &SettingsPanel, cx: &App) -> SettingPage {
         let shown = panel.shown_category.clone();
         SettingPage::new(t!(self.title))
             .icon(Icon::new(self.icon))
             // Drawn only for the page on display: nothing to see, it notes
-            // which one that is. That is what the 关于 footer below the
-            // page follows, so a change asks for one more frame.
-            .title_suffix(move |window, cx| {
-                if shown.replace(ix) != ix {
-                    let weak = weak.clone();
-                    window.defer(cx, move |_, cx| {
-                        if let Some(panel) = weak.upgrade() {
-                            panel.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                }
+            // which one that is.
+            .title_suffix(move |_, _| {
+                shown.set(ix);
                 Empty
             })
             .groups((self.groups)(panel, cx))
@@ -1384,7 +1361,7 @@ fn bridge_path_row(client: BridgeClient, path: String, cx: &App) -> impl IntoEle
 fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     let snapshot = panel.updater.read(cx).snapshot();
     let (analytics_reader, analytics_writer) = (panel.store.clone(), panel.store.clone());
-    let groups = vec![
+    let mut groups = vec![
         SettingGroup::new()
             .title(t!("settings.about.updates"))
             .items([
@@ -1429,67 +1406,105 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
             )
             .description(t!("settings.about.website_description"))]),
     ];
+    // The keepsake is a Chinese verse for a Chinese reader: the English
+    // interface leaves it out rather than showing text it cannot translate.
+    if crate::i18n::locale() == "zh-CN" {
+        groups.push(keepsake_banner_group());
+    }
     groups
 }
 
-/// 关于 的页脚: a small round photo and the verse, one quiet strip at the
-/// bottom of the settings panel. No group, border or background of its own;
-/// it should read like the copyright line, not like a card.
-fn keepsake_footer(cx: &App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
-    let mut lines: Vec<SharedString> = t!("settings.about.keepsake_poem")
-        .lines()
-        .map(|line| SharedString::from(line.to_string()))
-        .collect();
-    // The note rides at the end of the last line, as fine print does.
-    if let Some(last) = lines.pop() {
-        lines.push(SharedString::from(format!(
-            "{} · {}",
-            last,
-            t!("settings.about.keepsake_note")
-        )));
-    }
-    h_flex()
-        .id("about-keepsake")
-        .test_support()
-        .aria_label(t!("settings.about.keepsake_alt"))
-        .w_full()
-        .justify_center()
-        .items_center()
-        .gap_3()
-        .py_3()
-        .opacity(0.8)
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(rems(3.))
-                .rounded_full()
-                .overflow_hidden()
-                // A rounded parent clips only the rectangle in GPUI, so the
-                // radius goes on the image too: that is what paints the
-                // circle.
-                .child(
-                    img(ABOUT_KEEPSAKE)
-                        .size_full()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
-        )
-        .child(
-            v_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_1()
-                .font(keepsake_verse_font())
-                .children(lines.into_iter().map(move |line| {
+/// 关于 的横幅: right below the ShellAs group, one card the width of the
+/// content, with the photo, the verse and the note over the ivory hills. A
+/// setting group is the only element the page lays out, so the item bleeds
+/// out of the group's card by as much as the card pads; the card's own 1 px
+/// border then reads as the banner's frame.
+fn keepsake_banner_group() -> SettingGroup {
+    SettingGroup::new().items([SettingItem::render(|_, _, cx| {
+        let theme = cx.theme();
+        let dark = theme.is_dark();
+        let lines: Vec<SharedString> = t!("settings.about.keepsake_poem")
+            .lines()
+            .map(|line| SharedString::from(line.to_string()))
+            .collect();
+        div()
+            .id("about-keepsake")
+            .test_support()
+            .aria_label(t!("settings.about.keepsake_alt"))
+            .relative()
+            .w_full()
+            .h(rems(5.))
+            // The group card pads 1 rem around its items; the negative
+            // margin lets the artwork run out to the card's border.
+            .margins(Edges::all(rems(-1.)))
+            .rounded(theme.radius)
+            .overflow_hidden()
+            .child(
+                img(ABOUT_BANNER)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(theme.radius)
+                    .object_fit(ObjectFit::Cover),
+            )
+            // The artwork is ivory, so on a dark theme it would glare; it is
+            // dimmed with the theme's own background so the text stays the
+            // theme's foreground instead of a hard-coded dark.
+            .when(dark, |card| {
+                card.child(
                     div()
-                        .text_xs()
-                        .line_height(relative(1.4))
-                        .text_color(muted)
-                        .whitespace_nowrap()
-                        .child(line)
-                })),
-        )
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.background.opacity(0.62)),
+                )
+            })
+            .child(
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .gap_4()
+                    .px_4()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(rems(3.5))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(
+                                img(ABOUT_KEEPSAKE)
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap_1()
+                            .font(keepsake_verse_font())
+                            .children(lines.into_iter().map(move |line| {
+                                div()
+                                    .text_sm()
+                                    .line_height(relative(1.4))
+                                    .text_color(theme.foreground)
+                                    .whitespace_nowrap()
+                                    .child(line)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child(t!("settings.about.keepsake_note")),
+                    ),
+            )
+    })])
 }
 
 /// The serif the verse is set in, best first: Songti on macOS, SimSun on

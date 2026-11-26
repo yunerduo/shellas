@@ -154,15 +154,24 @@ const BRAND_ICONS: &[(&str, &[u8])] = &[(
 /// Docker's whale, for `Icon::path`.
 pub const DOCKER_ICON: &str = "icons/brand/docker.svg";
 
-/// The photo at the foot of 关于: one JPEG, embedded like the artwork above
-/// and kept at 320 px for the 96 px circle it is drawn in.
-const ABOUT_IMAGES: &[(&str, &[u8])] = &[(
-    ABOUT_KEEPSAKE,
-    include_bytes!("../../assets/about/xiaoman.jpg"),
-)];
+/// The artwork at the foot of 关于: the photo and the banner background,
+/// embedded like the artwork above.
+const ABOUT_IMAGES: &[(&str, &[u8])] = &[
+    (
+        ABOUT_KEEPSAKE,
+        include_bytes!("../../assets/about/xiaoman.jpg"),
+    ),
+    (
+        ABOUT_BANNER,
+        include_bytes!("../../assets/about/xiaoman-banner.png"),
+    ),
+];
 
 /// The photo at the foot of 关于, for `img()`.
 pub const ABOUT_KEEPSAKE: &str = "about/xiaoman.jpg";
+
+/// The ivory banner behind it, cropped to 8:1 with the hills on the right.
+pub const ABOUT_BANNER: &str = "about/xiaoman-banner.png";
 
 /// Asset source for the application: the default component bundle plus the
 /// extra icons, the marks above and the SFTP lists' color icons.
@@ -239,7 +248,12 @@ mod tests {
             .unwrap()
             .expect("in the bundle");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]), "not a JPEG");
-        assert_eq!(AppAssets.list("about/").unwrap().len(), 1);
+        let banner = AppAssets
+            .load(super::ABOUT_BANNER)
+            .unwrap()
+            .expect("in the bundle");
+        assert!(banner.starts_with(&[0x89, b'P', b'N', b'G']), "not a PNG");
+        assert_eq!(AppAssets.list("about/").unwrap().len(), 2);
     }
 
     #[test]

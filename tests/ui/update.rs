@@ -309,14 +309,21 @@ fn the_about_page_opens_the_website(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_about_page_ends_with_the_keepsake_footer(cx: &mut TestAppContext) {
+fn the_about_page_has_the_keepsake_banner(cx: &mut TestAppContext) {
     let (handle, _) = open_workspace(cx);
     open_about_settings(cx, handle);
-    // The footer follows the page the panel shows, which it learns while
-    // drawing that page, so it appears on the frame after the switch.
-    in_frame(cx, handle, |_, _| {});
     in_frame(cx, handle, |window, _| {
-        assert!(window.try_find("about-keepsake").is_some());
+        let banner = window.find("about-keepsake").bounds();
+        let website = window.find("open-website").bounds();
+        // It is part of the page: right below the ShellAs group, not pinned
+        // to the foot of the panel.
+        assert!(banner.top() > website.bottom());
+        assert!(banner.top() - website.bottom() < px(120.));
+        assert!(
+            banner.size.height >= px(64.) && banner.size.height <= px(80.),
+            "banner is {:?} tall",
+            banner.size.height
+        );
     });
 }
 
