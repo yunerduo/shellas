@@ -350,6 +350,17 @@ fn the_bastion_bridge_deploys_copies_and_comes_off(cx: &mut TestAppContext) {
         )
     );
 
+    // Two groups, which is what gives the category its expand arrow in the
+    // sidebar: gpui-component only gives a page children, and so a caret,
+    // when it has more than one group.
+    assert!(
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("bridge-paths").is_some()
+        })
+        .unwrap()
+    );
+
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("bridge-deploy", cx);

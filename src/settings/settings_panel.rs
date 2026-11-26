@@ -1218,10 +1218,11 @@ fn bridge_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
         SettingGroup::new()
             .title(t!("settings.bridge.group"))
             .description(t!("settings.bridge.description"))
-            .items([
-                bridge_status_item(folder, status),
-                bridge_paths_item(entries),
-            ]),
+            .items([bridge_status_item(folder, status)]),
+        SettingGroup::new()
+            .title(t!("settings.bridge.paths"))
+            .description(t!("settings.bridge.paths_description"))
+            .items([bridge_paths_item(entries)]),
     ]
 }
 
@@ -1293,24 +1294,16 @@ fn bridge_status_item(folder: Option<String>, status: Option<BridgeStatus>) -> S
     .keywords(keywords(t!("settings.bridge.keywords")))
 }
 
-/// The four paths a bastion's client settings can point at.
+/// The four paths a bastion's client settings can point at. Its group title
+/// and description say what they are for.
 fn bridge_paths_item(entries: Vec<(BridgeClient, String)>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
         let supported = !entries.is_empty();
         v_flex()
+            .id("bridge-paths")
+            .test_support()
             .w_full()
             .gap_3()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child(t!("settings.bridge.paths")))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("settings.bridge.paths_description")),
-                    ),
-            )
             .when(!supported, |column| {
                 column.child(
                     div()
