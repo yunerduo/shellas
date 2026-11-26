@@ -308,6 +308,18 @@ fn the_about_page_opens_the_website(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn the_about_page_ends_with_the_keepsake_footer(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx);
+    open_about_settings(cx, handle);
+    // The footer follows the page the panel shows, which it learns while
+    // drawing that page, so it appears on the frame after the switch.
+    in_frame(cx, handle, |_, _| {});
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("about-keepsake").is_some());
+    });
+}
+
 /// Open 设置 › 关于.
 fn open_about_settings(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));

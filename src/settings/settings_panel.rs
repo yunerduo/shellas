@@ -267,32 +267,41 @@ impl Panel for SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let weak = cx.entity().downgrade();
+        let about_ix = CATEGORIES.len() - 1;
+        // 关于 的页脚 is a strip of its own, below the page, not a setting
+        // group: a group would draw the card it is meant not to have.
+        let show_footer = self.shown_category.get() == about_ix && crate::i18n::locale() == "zh-CN";
+        let app: &App = cx;
+        v_flex()
             .id("settings")
             .test_support()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(app.theme().background)
+            .text_color(app.theme().foreground)
             .child(
-                Settings::new("settings-categories")
-                    .small()
-                    // Split geometry is an API boundary that takes `Pixels`.
-                    .sidebar_width(px(200.))
-                    .with_group_variant(GroupBoxVariant::Outline)
-                    // Used only when the tab comes back and `Settings`
-                    // starts over.
-                    .default_selected_index(SelectIndex {
-                        page_ix: self.shown_category.get(),
-                        group_ix: None,
-                    })
-                    .pages(
-                        CATEGORIES
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, category)| category.page(ix, self, cx)),
-                    ),
+                div().flex_1().min_h_0().child(
+                    Settings::new("settings-categories")
+                        .small()
+                        // Split geometry is an API boundary that takes `Pixels`.
+                        .sidebar_width(px(200.))
+                        .with_group_variant(GroupBoxVariant::Outline)
+                        // Used only when the tab comes back and `Settings`
+                        // starts over.
+                        .default_selected_index(SelectIndex {
+                            page_ix: self.shown_category.get(),
+                            group_ix: None,
+                        })
+                        .pages(
+                            CATEGORIES
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, category)| category.page(ix, self, weak.clone(), app)),
+                        ),
+                ),
             )
+            .when(show_footer, |this| this.child(keepsake_footer(app)))
     }
 }
 
@@ -370,14 +379,28 @@ const CATEGORIES: [Category; 11] = [
 
 impl Category {
     /// The page of the category at `ix` in `CATEGORIES`.
-    fn page(&self, ix: usize, panel: &SettingsPanel, cx: &App) -> SettingPage {
+    fn page(
+        &self,
+        ix: usize,
+        panel: &SettingsPanel,
+        weak: WeakEntity<SettingsPanel>,
+        cx: &App,
+    ) -> SettingPage {
         let shown = panel.shown_category.clone();
         SettingPage::new(t!(self.title))
             .icon(Icon::new(self.icon))
             // Drawn only for the page on display: nothing to see, it notes
-            // which one that is.
-            .title_suffix(move |_, _| {
-                shown.set(ix);
+            // which one that is. That is what the 关于 footer below the
+            // page follows, so a change asks for one more frame.
+            .title_suffix(move |window, cx| {
+                if shown.replace(ix) != ix {
+                    let weak = weak.clone();
+                    window.defer(cx, move |_, cx| {
+                        if let Some(panel) = weak.upgrade() {
+                            panel.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
                 Empty
             })
             .groups((self.groups)(panel, cx))
@@ -1361,7 +1384,7 @@ fn bridge_path_row(client: BridgeClient, path: String, cx: &App) -> impl IntoEle
 fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     let snapshot = panel.updater.read(cx).snapshot();
     let (analytics_reader, analytics_writer) = (panel.store.clone(), panel.store.clone());
-    let mut groups = vec![
+    let groups = vec![
         SettingGroup::new()
             .title(t!("settings.about.updates"))
             .items([
@@ -1406,71 +1429,67 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
             )
             .description(t!("settings.about.website_description"))]),
     ];
-    // The keepsake is a Chinese verse for a Chinese reader: the English
-    // interface leaves it out rather than showing text it cannot translate.
-    if crate::i18n::locale() == "zh-CN" {
-        groups.push(keepsake_group());
-    }
     groups
 }
 
-/// 关于 的末尾, below the settings: a round photo on the left and the verse
-/// beside it. Unlabelled on purpose: it is a keepsake, not a setting.
-fn keepsake_group() -> SettingGroup {
-    SettingGroup::new().items([SettingItem::render(|_, _, cx| {
-        let muted = cx.theme().muted_foreground;
-        let couplets: Vec<SharedString> = t!("settings.about.keepsake_poem")
-            .lines()
-            .map(|line| SharedString::from(line.to_string()))
-            .collect();
-        h_flex()
-            .w_full()
-            .justify_center()
-            .items_center()
-            .gap_12()
-            .py_4()
-            .child(
-                div()
-                    .id("about-keepsake")
-                    .test_support()
-                    .aria_label(t!("settings.about.keepsake_alt"))
-                    .flex_shrink_0()
-                    .size(rems(9.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    // A rounded parent clips only the rectangle in GPUI, so
-                    // the radius goes on the image too: that is what paints
-                    // the circle.
-                    .child(
-                        img(ABOUT_KEEPSAKE)
-                            .size_full()
-                            .rounded_full()
-                            .object_fit(ObjectFit::Cover),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_8()
-                    .font(keepsake_verse_font())
-                    .children(couplets.into_iter().map(move |couplet| {
-                        div()
-                            .text_lg()
-                            .line_height(rems(1.9))
-                            .text_color(muted)
-                            .whitespace_nowrap()
-                            .child(couplet)
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .opacity(0.7)
-                            .child(t!("settings.about.keepsake_note")),
-                    ),
-            )
-    })])
+/// 关于 的页脚: a small round photo and the verse, one quiet strip at the
+/// bottom of the settings panel. No group, border or background of its own;
+/// it should read like the copyright line, not like a card.
+fn keepsake_footer(cx: &App) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let mut lines: Vec<SharedString> = t!("settings.about.keepsake_poem")
+        .lines()
+        .map(|line| SharedString::from(line.to_string()))
+        .collect();
+    // The note rides at the end of the last line, as fine print does.
+    if let Some(last) = lines.pop() {
+        lines.push(SharedString::from(format!(
+            "{} · {}",
+            last,
+            t!("settings.about.keepsake_note")
+        )));
+    }
+    h_flex()
+        .id("about-keepsake")
+        .test_support()
+        .aria_label(t!("settings.about.keepsake_alt"))
+        .w_full()
+        .justify_center()
+        .items_center()
+        .gap_3()
+        .py_3()
+        .opacity(0.8)
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(rems(3.))
+                .rounded_full()
+                .overflow_hidden()
+                // A rounded parent clips only the rectangle in GPUI, so the
+                // radius goes on the image too: that is what paints the
+                // circle.
+                .child(
+                    img(ABOUT_KEEPSAKE)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .font(keepsake_verse_font())
+                .children(lines.into_iter().map(move |line| {
+                    div()
+                        .text_xs()
+                        .line_height(relative(1.4))
+                        .text_color(muted)
+                        .whitespace_nowrap()
+                        .child(line)
+                })),
+        )
 }
 
 /// The serif the verse is set in, best first: Songti on macOS, SimSun on
