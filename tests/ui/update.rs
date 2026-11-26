@@ -304,7 +304,7 @@ fn the_about_page_opens_the_website(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, cx| window.click("open-website", cx));
     assert_eq!(
         cx.opened_url().as_deref(),
-        Some("https://github.com/yunerduo/shellas")
+        Some("https://shellas.agree.host")
     );
 }
 

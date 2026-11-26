@@ -637,11 +637,11 @@ settings.about.analytics_description:
   zh-CN: 默认打开，可以在这里关掉。发送应用版本、操作系统和架构，用来了解安装量与版本分布，并改进 ShellAs。不会发送任何主机、凭据、命令或会话内容。
   en: On by default; turn it off here. It sends the app version, operating system and architecture, to count installs and versions and to improve ShellAs. No host, credential, command or session content is ever sent.
 settings.about.website:
-  zh-CN: GitHub
-  en: GitHub
+  zh-CN: 官方网站
+  en: Official website
 settings.about.website_description:
-  zh-CN: 源代码、下载和更新内容。
-  en: Source, downloads and release notes.
+  zh-CN: 下载、文档和更新内容。
+  en: Downloads, documentation and release notes.
 # The keepsake at the foot of 关于: a photo and the verse beneath it.
 settings.about.keepsake_alt:
   zh-CN: 小满的照片

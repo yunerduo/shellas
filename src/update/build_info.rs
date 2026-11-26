@@ -24,8 +24,8 @@ pub const APPLE_TEAM_ID: Option<&str> = option_env!("SHELLAS_APPLE_TEAM_ID");
 /// `SHELLAS_UPDATE_URL`.
 pub const RELEASES_API: &str = "https://shellas.agree.host/update/v1/{channel}.json";
 
-/// The project page.
-pub const WEBSITE: &str = "https://github.com/yunerduo/shellas";
+/// The official website.
+pub const WEBSITE: &str = "https://shellas.agree.host";
 
 /// Where a person downloads the app by hand.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/yunerduo/shellas/releases";

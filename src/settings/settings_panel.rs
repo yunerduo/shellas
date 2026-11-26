@@ -1399,8 +1399,8 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                     Button::new("open-website")
                         .outline()
                         .with_size(options.size())
-                        .icon(Icon::new(CatalogIcon::ExternalLink))
-                        .label("GitHub")
+                        .icon(Icon::new(CatalogIcon::House))
+                        .label("shellas.agree.host")
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenWebsite), cx))
                 }),
             )
