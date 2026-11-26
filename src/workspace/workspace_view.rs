@@ -74,8 +74,8 @@ use crate::host::{
 };
 use crate::i18n::{t, tn};
 use crate::settings::{
-    Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
-    SettingsStoreEvent, WindowSettings,
+    Appearance, DEFAULT_INTERFACE_FONT_SIZE, Integrations, SettingsPanel, SettingsPanelEvent,
+    SettingsStore, SettingsStoreEvent, WindowSettings,
 };
 use crate::sftp::{
     SftpRoute, SharedLocalDirectoryProvider, SharedSftpTransportProvider, SshSftpTransportProvider,
@@ -1689,8 +1689,10 @@ impl Workspace {
         let panel = cx.new(|cx| {
             let mut panel = SettingsPanel::new(
                 store,
-                integration,
-                bridge,
+                Integrations {
+                    cli: integration,
+                    bridge,
+                },
                 updater,
                 sync,
                 account,

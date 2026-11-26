@@ -23,6 +23,6 @@ pub use model::{
     TerminalBackgroundSettings, TerminalFontSettings, TerminalHighlightSettings,
     TerminalThemeSettings, UpdateSettings, WindowSettings,
 };
-pub use settings_panel::{SettingsPanel, SettingsPanelEvent, category_index};
+pub use settings_panel::{Integrations, SettingsPanel, SettingsPanelEvent, category_index};
 pub use store::{SettingsProblem, SettingsStore, SettingsStoreEvent};
 pub use sync_sections::ConfigSection;

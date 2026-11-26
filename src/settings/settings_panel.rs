@@ -108,17 +108,28 @@ pub struct SettingsPanel {
     _lock_subscription: Option<Subscription>,
 }
 
+/// The programs outside ShellAs that the settings page reports on: the
+/// `shellas` command and the bastion bridge. Taken together so the panel's
+/// constructor stays within the argument limit.
+pub struct Integrations {
+    pub cli: Entity<CliIntegration>,
+    pub bridge: Entity<BridgeIntegration>,
+}
+
 impl SettingsPanel {
     pub fn new(
         store: Entity<SettingsStore>,
-        integration: Entity<CliIntegration>,
-        bridge: Entity<BridgeIntegration>,
+        integrations: Integrations,
         updater: Entity<Updater>,
         sync: Entity<SyncService>,
         account: Entity<crate::account::AccountStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Integrations {
+            cli: integration,
+            bridge,
+        } = integrations;
         let highlight_rules = cx.new(|cx| HighlightRulesEditor::new(store.clone(), window, cx));
         let background_images = cx.new(|cx| BackgroundImagesEditor::new(store.clone(), window, cx));
         let shortcuts = cx.new(|cx| ShortcutsEditor::new(store.clone(), window, cx));
