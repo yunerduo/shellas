@@ -154,6 +154,16 @@ const BRAND_ICONS: &[(&str, &[u8])] = &[(
 /// Docker's whale, for `Icon::path`.
 pub const DOCKER_ICON: &str = "icons/brand/docker.svg";
 
+/// The photo at the foot of 关于: one JPEG, embedded like the artwork above
+/// and kept at 320 px for the 96 px circle it is drawn in.
+const ABOUT_IMAGES: &[(&str, &[u8])] = &[(
+    ABOUT_KEEPSAKE,
+    include_bytes!("../../assets/about/xiaoman.jpg"),
+)];
+
+/// The photo at the foot of 关于, for `img()`.
+pub const ABOUT_KEEPSAKE: &str = "about/xiaoman.jpg";
+
 /// Asset source for the application: the default component bundle plus the
 /// extra icons, the marks above and the SFTP lists' color icons.
 pub struct AppAssets;
@@ -163,6 +173,7 @@ impl AssetSource for AppAssets {
         if let Some((_, bytes)) = OS_ICONS
             .iter()
             .chain(BRAND_ICONS)
+            .chain(ABOUT_IMAGES)
             .chain(FILE_ICON_ASSETS)
             .find(|(name, _)| *name == path)
         {
@@ -181,6 +192,7 @@ impl AssetSource for AppAssets {
             OS_ICONS
                 .iter()
                 .chain(BRAND_ICONS)
+                .chain(ABOUT_IMAGES)
                 .chain(FILE_ICON_ASSETS)
                 .map(|(name, _)| *name)
                 .filter(|name| name.starts_with(path))
@@ -218,6 +230,16 @@ mod tests {
             .expect("in the bundle");
         assert!(bytes.starts_with(b"<svg"));
         assert!(String::from_utf8_lossy(&bytes).contains("<title>Docker</title>"));
+    }
+
+    #[test]
+    fn the_about_keepsake_is_in_the_bundle() {
+        let bytes = AppAssets
+            .load(super::ABOUT_KEEPSAKE)
+            .unwrap()
+            .expect("in the bundle");
+        assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]), "not a JPEG");
+        assert_eq!(AppAssets.list("about/").unwrap().len(), 1);
     }
 
     #[test]

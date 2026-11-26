@@ -1410,50 +1410,99 @@ fn about_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     groups
 }
 
-/// 关于 的末尾, below the settings: a small round photo and the verse that
-/// goes with it. Unlabelled on purpose: it is a keepsake, not a setting.
+/// 关于 的末尾, below the settings: a round photo on the left and the verse
+/// beside it. Unlabelled on purpose: it is a keepsake, not a setting.
 fn keepsake_group() -> SettingGroup {
     SettingGroup::new().items([SettingItem::render(|_, _, cx| {
         let muted = cx.theme().muted_foreground;
-        let poem = t!("settings.about.keepsake_poem");
-        let lines: Vec<SharedString> = poem
+        let poem_lines: Vec<SharedString> = t!("settings.about.keepsake_poem")
             .lines()
             .map(|line| SharedString::from(line.to_string()))
             .collect();
-        v_flex()
+        // 四句按两联排：前两句一联，后两句一联，中间空一点。
+        let stanzas: Vec<Vec<SharedString>> =
+            poem_lines.chunks(2).map(|stanza| stanza.to_vec()).collect();
+        h_flex()
             .w_full()
+            .justify_center()
             .items_center()
-            .gap_4()
-            .py_2()
+            .gap_10()
+            .py_4()
             .child(
                 div()
                     .id("about-keepsake")
                     .test_support()
                     .aria_label(t!("settings.about.keepsake_alt"))
-                    .size(rems(6.))
+                    .flex_shrink_0()
+                    .size(rems(9.))
                     .rounded_full()
                     .overflow_hidden()
                     .child(img(ABOUT_KEEPSAKE).size_full().object_fit(ObjectFit::Cover)),
             )
             .child(
                 v_flex()
-                    .items_center()
-                    .children(lines.into_iter().map(move |line| {
-                        div()
-                            .text_sm()
-                            .line_height(rems(1.75))
-                            .text_color(muted)
-                            .child(line)
-                    }))
+                    .min_w_0()
+                    .items_start()
+                    .gap_5()
+                    .child(v_flex().gap_4().font(keepsake_verse_font()).children(
+                        stanzas.into_iter().map(move |stanza| {
+                            v_flex().gap_1().children(stanza.into_iter().map(|line| {
+                                div()
+                                    .text_lg()
+                                    .line_height(rems(1.9))
+                                    .text_color(muted)
+                                    .child(line)
+                            }))
+                        }),
+                    ))
                     .child(
                         div()
-                            .mt_3()
-                            .text_xs()
+                            .text_sm()
                             .text_color(muted)
+                            .opacity(0.7)
                             .child(t!("settings.about.keepsake_note")),
                     ),
             )
     })])
+}
+
+/// The serif the verse is set in, best first: Songti on macOS, SimSun on
+/// Windows, Source Han / Noto Serif on Linux. GPUI takes one family plus
+/// fallbacks, and a machine with none of them ends on the system UI font.
+fn keepsake_verse_font() -> Font {
+    #[cfg(target_os = "macos")]
+    const FAMILIES: [&str; 5] = [
+        "Songti SC",
+        "STSong",
+        "Source Han Serif SC",
+        "Noto Serif CJK SC",
+        "SimSun",
+    ];
+    #[cfg(windows)]
+    const FAMILIES: [&str; 5] = [
+        "SimSun",
+        "Noto Serif CJK SC",
+        "Source Han Serif SC",
+        "Songti SC",
+        "STSong",
+    ];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    const FAMILIES: [&str; 5] = [
+        "Source Han Serif SC",
+        "Noto Serif CJK SC",
+        "AR PL UMing CN",
+        "SimSun",
+        "Songti SC",
+    ];
+    Font {
+        fallbacks: Some(FontFallbacks::from_fonts(
+            FAMILIES[1..]
+                .iter()
+                .map(|family| family.to_string())
+                .collect(),
+        )),
+        ..font(FAMILIES[0])
+    }
 }
 
 /// 当前版本: where updating stands under the title, and the version with the

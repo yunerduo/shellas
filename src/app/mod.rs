@@ -18,7 +18,7 @@ mod window_hiding;
 
 pub use actions::*;
 pub use app_icon::show_logo_when_unbundled;
-pub use assets::{AppAssets, CatalogIcon, DOCKER_ICON};
+pub use assets::{ABOUT_KEEPSAKE, AppAssets, CatalogIcon, DOCKER_ICON};
 pub use computer::computer_name;
 #[cfg(target_os = "macos")]
 pub use menu_bar::show_menu_bar;
