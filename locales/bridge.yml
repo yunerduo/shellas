@@ -1,0 +1,32 @@
+_version: 2
+
+# 堡垒机桥接：被堡垒机当作 xshell.exe 等客户端拉起时，写进日志、弹在消息框
+# 里的说明。桥接器是独立进程，语言取自设置里保存的界面语言。
+
+# 参数不成样子，桥接器没有链接可开。
+bridge.trouble.no_arguments:
+  zh-CN: 没有收到任何参数
+  en: No arguments were passed.
+bridge.trouble.no_host:
+  zh-CN: 参数里没有地址
+  en: No address in the arguments.
+bridge.trouble.only_session:
+  zh-CN: 只给了会话名 %{name}，参数里没有地址
+  en: Only the session %{name} was named; the arguments have no address.
+bridge.trouble.telnet:
+  zh-CN: ShellAs 还不能打开 telnet:// 链接
+  en: ShellAs cannot open telnet:// links yet.
+bridge.trouble.scheme:
+  zh-CN: 不支持的协议 %{scheme}
+  en: Unsupported scheme %{scheme}.
+
+# 消息框的标题与正文。
+bridge.message.title:
+  zh-CN: ShellAs 桥接
+  en: ShellAs bridge
+bridge.shellas_missing:
+  zh-CN: 找不到 ShellAs。请把 ShellAs 和桥接程序放在一起，或用 SHELLAS_EXE 指定 shellas.exe 的路径。
+  en: Couldn’t find ShellAs. Keep it in the same folder as the bridge, or set SHELLAS_EXE to the path of shellas.exe.
+bridge.start_failed:
+  zh-CN: 无法启动 ShellAs：%{error}
+  en: "Couldn’t start ShellAs: %{error}"

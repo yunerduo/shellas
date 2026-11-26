@@ -48,6 +48,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use url::Url;
 
 use crate::host::standard_url;
+use crate::i18n::t;
 
 /// The port a link names when neither the bastion nor the client gives one.
 const SSH_PORT: u16 = 22;
@@ -121,7 +122,7 @@ pub struct Launch {
 }
 
 /// Why the arguments do not make a link. Worded for the log and the message
-/// box, in both languages the interface has.
+/// box, in the language the interface is set to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trouble {
     NoArguments,
@@ -134,18 +135,13 @@ pub enum Trouble {
 impl Trouble {
     pub fn describe(&self) -> String {
         match self {
-            Trouble::NoArguments => "没有收到任何参数 / No arguments were passed".to_owned(),
-            Trouble::NoHost => "参数里没有主机地址 / No host in the arguments".to_owned(),
-            Trouble::OnlySession(name) => format!(
-                "只给了保存的会话 {name}，参数里没有地址 / Only the saved session {name} was named, with no host"
-            ),
-            Trouble::Telnet => {
-                "ShellAs 还不能打开 telnet:// 链接 / ShellAs cannot open telnet:// links yet"
-                    .to_owned()
+            Trouble::NoArguments => t!("bridge.trouble.no_arguments").to_string(),
+            Trouble::NoHost => t!("bridge.trouble.no_host").to_string(),
+            Trouble::OnlySession(name) => {
+                t!("bridge.trouble.only_session", name = name).to_string()
             }
-            Trouble::Scheme(scheme) => {
-                format!("不支持的协议 {scheme} / Unsupported scheme {scheme}")
-            }
+            Trouble::Telnet => t!("bridge.trouble.telnet").to_string(),
+            Trouble::Scheme(scheme) => t!("bridge.trouble.scheme", scheme = scheme).to_string(),
         }
     }
 }
@@ -644,7 +640,8 @@ fn report(message: &str) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let text: Vec<u16> = format!("ShellAs 桥接 / ShellAs bridge\r\n\r\n{message}\0")
+        let title = t!("bridge.message.title");
+        let text: Vec<u16> = format!("{title}\r\n\r\n{message}\0")
             .encode_utf16()
             .collect();
         let caption: Vec<u16> = "ShellAs\0".encode_utf16().collect();
@@ -659,9 +656,20 @@ fn report(message: &str) {
     }
 }
 
+/// Put the messages in the language the app's window is in, the way the
+/// `shellas` command does: `t!` reads a compiled-in table and the saved
+/// setting, so it needs no window and no GPUI context.
+fn adopt_interface_language() {
+    if let Ok(path) = crate::app::settings_path() {
+        let (settings, _) = crate::settings::SettingsStore::load(path);
+        crate::i18n::set_locale(settings.settings().language.resolved());
+    }
+}
+
 /// Entry point of every bridge program: read the arguments as the client
 /// they impersonate would, log them, and start ShellAs with the link.
 pub fn main() -> i32 {
+    adopt_interface_language();
     let program = program_name();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -680,17 +688,13 @@ pub fn main() -> i32 {
         }
     };
     let Some(exe) = shellas_executable() else {
-        report(
-            "找不到 ShellAs。请把 ShellAs 和桥接程序放在一起，或用 SHELLAS_EXE 指定 shellas.exe 的路径。 / ShellAs was not found. Keep both in one folder, or set SHELLAS_EXE to shellas.exe.",
-        );
+        report(&t!("bridge.shellas_missing"));
         return 3;
     };
     match start(&exe, &launch) {
         Ok(()) => 0,
         Err(error) => {
-            report(&format!(
-                "无法启动 ShellAs：{error} / Could not start ShellAs: {error}"
-            ));
+            report(&t!("bridge.start_failed", error = error));
             4
         }
     }
