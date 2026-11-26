@@ -13,6 +13,7 @@ pub mod analytics;
 pub mod app;
 pub mod app_lock;
 pub mod assistant;
+pub mod bridge;
 pub mod cli;
 pub mod connection;
 pub mod credential;
