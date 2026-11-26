@@ -1432,7 +1432,9 @@ fn keepsake_banner_group() -> SettingGroup {
             .test_support()
             .aria_label(t!("settings.about.keepsake_alt"))
             .relative()
-            .w_full()
+            // No width of its own: the negative margins below make the
+            // stretch width the card's width plus the padding, so the
+            // artwork reaches the border at every window size.
             .h(rems(5.))
             // The group card pads 1 rem around its items; the negative
             // margin lets the artwork run out to the card's border.

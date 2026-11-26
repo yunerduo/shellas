@@ -312,19 +312,33 @@ fn the_about_page_opens_the_website(cx: &mut TestAppContext) {
 fn the_about_page_has_the_keepsake_banner(cx: &mut TestAppContext) {
     let (handle, _) = open_workspace(cx);
     open_about_settings(cx, handle);
-    in_frame(cx, handle, |window, _| {
-        let banner = window.find("about-keepsake").bounds();
-        let website = window.find("open-website").bounds();
-        // It is part of the page: right below the ShellAs group, not pinned
-        // to the foot of the panel.
-        assert!(banner.top() > website.bottom());
-        assert!(banner.top() - website.bottom() < px(120.));
-        assert!(
-            banner.size.height >= px(64.) && banner.size.height <= px(80.),
-            "banner is {:?} tall",
-            banner.size.height
-        );
-    });
+    for width in [1024., 1920.] {
+        cx.simulate_window_resize(handle.into(), size(px(width), px(900.)));
+        cx.run_until_parked();
+        in_frame(cx, handle, |window, _| {
+            let banner = window.find("about-keepsake").bounds();
+            let website = window.find("open-website").bounds();
+            let settings = window.find("settings").bounds();
+            // The artwork reaches the card's right border at every width:
+            // one page padding short of the panel, no white strip.
+            let padding = window.rem_size();
+            assert!(
+                (settings.right() - padding - banner.right()).abs() <= px(3.),
+                "at {width}: banner ends at {}, panel at {}",
+                banner.right(),
+                settings.right()
+            );
+            // It is part of the page: right below the ShellAs group, not
+            // pinned to the foot of the panel.
+            assert!(banner.top() > website.bottom());
+            assert!(banner.top() - website.bottom() < px(120.));
+            assert!(
+                banner.size.height >= px(64.) && banner.size.height <= px(80.),
+                "banner is {:?} tall",
+                banner.size.height
+            );
+        });
+    }
 }
 
 /// Open 设置 › 关于.
