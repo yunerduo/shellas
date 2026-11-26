@@ -28,12 +28,11 @@ pub const RELEASES_API: &str = "https://shellas.agree.host/update/v1/{channel}.j
 pub const WEBSITE: &str = "https://shellas.agree.host";
 
 /// Where a person downloads the app by hand.
-pub const DOWNLOAD_PAGE: &str = "https://github.com/yunerduo/shellas/releases";
+pub const DOWNLOAD_PAGE: &str = "https://shellas.agree.host/download";
 
-/// What each version changed: the releases page carries every changelog,
-/// in the language it was written in.
+/// What each version changed, on the website.
 pub fn changelog_page(_locale: &str) -> &'static str {
-    DOWNLOAD_PAGE
+    "https://shellas.agree.host/changelog"
 }
 
 /// The minisign public keys a manifest may be signed with: the key in use,
