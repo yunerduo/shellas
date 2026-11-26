@@ -4,6 +4,21 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (Agree ShellAs’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.25]
+
+### Added
+
+- Settings has a new Bastion bridge category that deploys the Xshell, PuTTY, SecureCRT and SecureNetTerm entries into the `bridge` folder in the data directory in one click; point a bastion’s client path at one of them and ShellAs opens that session. Each launch is recorded in `bridge.log` in the data directory, with the password shown as `***`.
+- Cloud sync now asks once when this computer and the cloud differ — Cloud wins, Merge, This computer wins, or Not now — and syncs once automatically at every start while signed in.
+
+### Improved
+
+- Improved the overall experience
+
+### Fixed
+
+- Fixed a few known issues
+
 ## [0.1.24]
 
 ### Added
