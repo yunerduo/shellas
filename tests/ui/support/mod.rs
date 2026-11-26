@@ -20,6 +20,7 @@ pub use shellrs::app::{
     ReconnectTerminal, RemoveAgentSkill, RenameGroup, RenameTerminal, StartForward, StopForward,
     ToggleHostPanel, ToggleToolSidebar,
 };
+pub use shellrs::bridge::BridgePaths;
 pub use shellrs::cli::{AgentKind, IntegrationPaths};
 pub use shellrs::connection::{
     AuthenticationRequest, ConnectionPrompt, ConnectionPromptKind, ConnectionPromptReply,

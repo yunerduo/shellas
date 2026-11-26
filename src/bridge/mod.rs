@@ -41,6 +41,15 @@
 //! SecureNetTerm sessions) has no link form in ShellAs yet, so the bridge
 //! refuses it and says why instead of opening the wrong thing.
 
+mod install;
+mod integration;
+
+pub use install::{
+    BridgeClient, BridgePaths, BridgeStatus, FOLDER, POINTER_FILE, bridge_status, install_bridge,
+    remove_bridge,
+};
+pub use integration::BridgeIntegration;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -581,8 +590,10 @@ fn program_name() -> String {
         .unwrap_or_else(|| "shellas-bridge".to_owned())
 }
 
-/// ShellAs to start: `SHELLAS_EXE`, else beside the bridge (a portable copy
-/// or a release package keeps them together), else on `PATH`.
+/// ShellAs to start: `SHELLAS_EXE`, else the one `shellas.txt` beside the
+/// bridge names (a bridge deployed to the data directory keeps it there),
+/// else beside the bridge (a portable copy or a release package keeps them
+/// together), else on `PATH`.
 fn shellas_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(SHELLAS_ENV) {
         let path = PathBuf::from(path);
@@ -597,6 +608,9 @@ fn shellas_executable() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        if let Some(path) = install::pointer_in(dir) {
+            return Some(path);
+        }
         dirs.push(dir.to_path_buf());
         dirs.push(dir.join("bridge"));
         if let Some(parent) = dir.parent() {

@@ -15,7 +15,8 @@ if (-not $dumpbin) {
 }
 
 $failed = $false
-foreach ($program in "shellas.exe", "shellas-cli.exe") {
+foreach ($program in "shellas.exe", "shellas-cli.exe",
+    "xshell.exe", "putty.exe", "securecrt.exe", "securenetterm.exe") {
   $path = Join-Path $Folder $program
   $dlls = @(& $dumpbin /nologo /dependents $path |
     ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' })

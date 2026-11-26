@@ -237,6 +237,17 @@ workspace.cli.skill_copied:
   zh-CN: 已复制 shellas skill
   en: Copied the shellas skill
 
+# 堡垒机桥接.
+workspace.bridge.deploy_failed:
+  zh-CN: 无法部署堡垒机桥接
+  en: Couldn’t deploy the bastion bridge
+workspace.bridge.remove_failed:
+  zh-CN: 无法移除堡垒机桥接
+  en: Couldn’t remove the bastion bridge
+workspace.bridge.path_copied:
+  zh-CN: 已复制客户端路径
+  en: Copied the client path
+
 # Changes not saved yet, which a close or a quit would lose. `files` is
 # one of the workspace.files phrases.
 workspace.files.single:

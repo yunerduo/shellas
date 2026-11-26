@@ -35,22 +35,23 @@ use crate::app::{
     CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal, CloseSettings, CloseTabs,
     CloseTerminal, CloudConfirmOverwrite, CloudKeepBoth, CloudMerge, CloudTakeCloud,
     CloudTakeLocal, CollapseAllGroups, ConnectGroup, ConnectHost, ConnectHosts, CopyAgentSkill,
-    CopyHostAddress, CopyHostAddresses, CopyHostId, CopyHostIds, CopyTerminal, DeleteGroup,
-    DeleteHost, DeleteHosts, DisconnectTerminal, DismissTerminalFind, DuplicateHost,
+    CopyBridgePath, CopyHostAddress, CopyHostAddresses, CopyHostId, CopyHostIds, CopyTerminal,
+    DeleteGroup, DeleteHost, DeleteHosts, DisconnectTerminal, DismissTerminalFind, DuplicateHost,
     DuplicateHosts, DuplicateTerminal, EditAccountNickname, EditHost, ExpandAllGroups,
     ExplorerAction, ExplorerCommand, ExplorerShortcut, FindInTerminal, FindNextInTerminal,
-    FindPreviousInTerminal, FocusSearch, InstallAgentSkill, InstallCliCommand, MaximizeWindow,
-    MoveHostNode, NewChildGroup, NewGroup, NewHost, NewHostInGroup, NewLocalTerminal,
-    NewTemporaryConnection, OpenAccountSettings, OpenExplorer, OpenExplorerHosts, OpenSettings,
-    PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration, RegisterAccount,
-    RemoveAccountAvatar, RemoveAgentSkill, RemoveCliCommand, RenameExplorer, RenameGroup,
-    RenameTerminal, RestartLocalTerminal, RestoreWindow, SelectAllTerminal, SendBreak,
-    SetCloudSync, SetFileSizeFormat, SetRememberSyncPassword, ShowOrHideApp, SignInAccount,
-    SignOutAccount, ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind,
-    UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut,
-    ZoomTerminalReset,
+    FindPreviousInTerminal, FocusSearch, InstallAgentSkill, InstallBridge, InstallCliCommand,
+    MaximizeWindow, MoveHostNode, NewChildGroup, NewGroup, NewHost, NewHostInGroup,
+    NewLocalTerminal, NewTemporaryConnection, OpenAccountSettings, OpenExplorer, OpenExplorerHosts,
+    OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal, RefreshBridgeIntegration,
+    RefreshCliIntegration, RegisterAccount, RemoveAccountAvatar, RemoveAgentSkill, RemoveBridge,
+    RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal,
+    RestoreWindow, SelectAllTerminal, SendBreak, SetCloudSync, SetFileSizeFormat,
+    SetRememberSyncPassword, ShowOrHideApp, SignInAccount, SignOutAccount, ToggleHiddenFiles,
+    ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind, UploadCloudSyncNow, ZoomIn, ZoomOut,
+    ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::assistant::panel::AssistantPanel;
+use crate::bridge::{BridgeIntegration, BridgePaths};
 use crate::cli::{CliIntegration, CliServer, IntegrationPaths, SshCliBackend};
 use crate::connection::{
     ConnectionPrompt, ConnectionPromptField, ConnectionPromptKind, ConnectionPromptReply,
@@ -223,6 +224,10 @@ pub struct Workspace {
     /// they are there. No paths in UI tests, so nothing reaches the home
     /// directory unless a test hands it a temporary one.
     cli_integration: Entity<CliIntegration>,
+    /// What of the bastion bridge is deployed into the data directory, and
+    /// whether it is this build's. No paths in UI tests, so nothing reaches
+    /// the real data directory unless a test hands it a temporary one.
+    bridge: Entity<BridgeIntegration>,
     /// Answers the `shellas` command. Production only: UI tests never
     /// listen on the real socket.
     pub(super) cli_server: Option<CliServer>,
@@ -347,6 +352,9 @@ impl Workspace {
         this.cli_integration.update(cx, |integration, cx| {
             integration.set_paths(IntegrationPaths::system(), cx);
             integration.update_outdated(cx);
+        });
+        this.bridge.update(cx, |bridge, cx| {
+            bridge.set_paths(BridgePaths::system(), cx);
         });
         let secrets = this.store.read(cx).secrets();
         let backend = Arc::new(SshCliBackend::new(connector, sftp, secrets));
@@ -785,6 +793,7 @@ impl Workspace {
             settings,
             account,
             cli_integration: cx.new(|_| CliIntegration::new(None)),
+            bridge: cx.new(|_| BridgeIntegration::new(None)),
             cli_server: None,
             locked_links: Vec::new(),
             updater,
@@ -990,6 +999,12 @@ impl Workspace {
     /// Tests hand it a temporary home and bin directory.
     pub fn cli_integration(&self) -> &Entity<CliIntegration> {
         &self.cli_integration
+    }
+
+    /// Tests hand it temporary folders so nothing reaches the real data
+    /// directory or the program beside the test binary.
+    pub fn bridge_integration(&self) -> &Entity<BridgeIntegration> {
+        &self.bridge
     }
 
     pub fn updater(&self) -> &Entity<Updater> {
@@ -1666,12 +1681,22 @@ impl Workspace {
         let integration = self.cli_integration.clone();
         // Something may have been installed or removed since last time.
         integration.update(cx, |integration, cx| integration.refresh(cx));
+        let bridge = self.bridge.clone();
+        bridge.update(cx, |bridge, cx| bridge.refresh(cx));
         let updater = self.updater.clone();
         let sync = self.sync.clone();
         let account = self.account.clone();
         let panel = cx.new(|cx| {
-            let mut panel =
-                SettingsPanel::new(store, integration, updater, sync, account, window, cx);
+            let mut panel = SettingsPanel::new(
+                store,
+                integration,
+                bridge,
+                updater,
+                sync,
+                account,
+                window,
+                cx,
+            );
             if let Some(category) = category {
                 panel.start_at(category);
             }
@@ -2320,6 +2345,59 @@ impl Workspace {
         window.push_notification(Notification::success(t!("workspace.cli.skill_copied")), cx);
     }
 
+    fn on_install_bridge(
+        &mut self,
+        _: &InstallBridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_bridge(
+            t!("workspace.bridge.deploy_failed"),
+            crate::bridge::install_bridge,
+            window,
+            cx,
+        );
+    }
+
+    fn on_remove_bridge(&mut self, _: &RemoveBridge, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_bridge(
+            t!("workspace.bridge.remove_failed"),
+            crate::bridge::remove_bridge,
+            window,
+            cx,
+        );
+    }
+
+    fn on_refresh_bridge_integration(
+        &mut self,
+        _: &RefreshBridgeIntegration,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bridge.update(cx, |bridge, cx| bridge.refresh(cx));
+    }
+
+    fn on_copy_bridge_path(
+        &mut self,
+        action: &CopyBridgePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self
+            .bridge
+            .read(cx)
+            .paths()
+            .map(|paths| paths.program(action.0).display().to_string());
+        let Some(path) = path else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+        window.push_notification(
+            Notification::success(t!("workspace.bridge.path_copied")),
+            cx,
+        );
+    }
+
     /// Install or remove part of the external CLI off the main thread, then
     /// look again at what is there. Installing the command can wait on the
     /// system's administrator prompt.
@@ -2347,6 +2425,34 @@ impl Workspace {
                     Ok(()) => {}
                 }
                 integration.update(cx, |integration, cx| integration.refresh(cx));
+            });
+        })
+        .detach();
+    }
+
+    /// Deploy or remove the bastion bridge off the main thread, then look
+    /// again at what is there.
+    fn change_bridge(
+        &mut self,
+        failure: SharedString,
+        change: impl FnOnce(&BridgePaths) -> std::io::Result<()> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bridge = self.bridge.clone();
+        let Some(paths) = bridge.read(cx).paths().cloned() else {
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx.background_spawn(async move { change(&paths) }).await;
+            let _ = cx.update(|window, cx| {
+                if let Err(error) = result {
+                    window.push_notification(
+                        Notification::error(error.to_string()).title(failure),
+                        cx,
+                    );
+                }
+                bridge.update(cx, |bridge, cx| bridge.refresh(cx));
             });
         })
         .detach();
@@ -3942,6 +4048,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_host_details))
             .on_action(cx.listener(Self::on_remove_agent_skill))
             .on_action(cx.listener(Self::on_refresh_cli_integration))
+            .on_action(cx.listener(Self::on_install_bridge))
+            .on_action(cx.listener(Self::on_remove_bridge))
+            .on_action(cx.listener(Self::on_refresh_bridge_integration))
+            .on_action(cx.listener(Self::on_copy_bridge_path))
             .on_action(cx.listener(Self::on_check_for_updates))
             .on_action(cx.listener(Self::on_download_update))
             .on_action(cx.listener(Self::on_show_update))

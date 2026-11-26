@@ -22,6 +22,18 @@ appdir="$work/ShellAs.AppDir"
 mkdir -p "$appdir/usr/bin"
 cp "$binary" "$appdir/usr/bin/shellas"
 chmod 755 "$appdir/usr/bin/shellas"
+# The bastion bridges, which a bastion host launches in place of Xshell and
+# the like: 设置 › 堡垒机 copies them out of the mount into the data directory,
+# whose path does not change with the mount.
+for name in xshell putty securecrt securenetterm; do
+    if [ -f "$(dirname "$binary")/$name" ]; then
+        mkdir -p "$appdir/usr/bin/bridge"
+        cp "$(dirname "$binary")/$name" "$appdir/usr/bin/bridge/"
+        chmod 755 "$appdir/usr/bin/bridge/$name"
+    else
+        echo "warning: no $name beside $binary; the AppImage has no bridge for it" >&2
+    fi
+done
 cp "$here/shellas.desktop" "$appdir/shellas.desktop"
 icon="$root/assets/logo/shellas.png"
 if [ ! -f "$icon" ]; then

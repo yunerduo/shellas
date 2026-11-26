@@ -112,7 +112,7 @@ jobs:
       - name: Build the architecture-specific app
         run: |
           export SHELLAS_BUILD_DATE=$(date -u +%Y-%m-%d)
-          cargo build --release --locked --bin shellas --target "$ARCH-apple-darwin"
+          cargo build --release --locked --bins --target "$ARCH-apple-darwin"
           mkdir -p dist build
           lipo "target/$ARCH-apple-darwin/release/shellas" -verify_arch "${ARCH/aarch64/arm64}"
           packaging/macos/bundle.sh "target/$ARCH-apple-darwin/release/shellas" "$VERSION" "$GITHUB_RUN_NUMBER" build
@@ -225,16 +225,24 @@ jobs:
           # Compress-Archive would drop it.
           $folder = Join-Path $env:RUNNER_TEMP "portable"
           New-Item -ItemType Directory -Force -Path (Join-Path $folder "data") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $folder "bridge") | Out-Null
           Copy-Item "target\release\shellas.exe", "target\release\shellas-cli.exe" $folder
+          # The bastion bridges: 设置 › 堡垒机 copies them into the data folder.
+          "xshell", "putty", "securecrt", "securenetterm" |
+            ForEach-Object { Copy-Item "target\release\$_.exe" (Join-Path $folder "bridge") }
           $zip = "$env:GITHUB_WORKSPACE\dist\ShellAs-$env:VERSION-windows-x86_64-portable.zip"
           Push-Location $folder
-          7z a -tzip -mx=9 $zip shellas.exe shellas-cli.exe data
+          7z a -tzip -mx=9 $zip shellas.exe shellas-cli.exe data bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           # The first path listed is the archive itself.
           $entries = 7z l -slt $zip | Select-String '^Path = ' |
-            ForEach-Object { $_.Line.Substring(7) } | Select-Object -Skip 1
-          if (Compare-Object @($entries) @('data', 'shellas-cli.exe', 'shellas.exe')) {
+            ForEach-Object { $_.Line.Substring(7).Replace('/', '\') } | Select-Object -Skip 1
+          $expected = @(
+            'bridge', 'bridge\putty.exe', 'bridge\securecrt.exe',
+            'bridge\securenetterm.exe', 'bridge\xshell.exe',
+            'data', 'shellas-cli.exe', 'shellas.exe')
+          if (Compare-Object @($entries) $expected) {
             Write-Error "The portable zip holds: $($entries -join ', ')"
             exit 1
           }
@@ -277,7 +285,7 @@ jobs:
       - name: Build
         run: |
           export SHELLAS_BUILD_DATE=$(date -u +%Y-%m-%d)
-          cargo build --release --locked --bin shellas
+          cargo build --release --locked --bins
       - name: Needs glibc 2.31 at most
         run: |
           needed=$(objdump -T target/release/shellas | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)

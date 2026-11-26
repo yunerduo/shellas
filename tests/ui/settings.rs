@@ -280,6 +280,121 @@ fn agent_skills_install_where_each_agent_looks_and_come_off_again(cx: &mut TestA
     );
 }
 
+#[gpui_kit::test]
+fn the_bastion_bridge_deploys_copies_and_comes_off(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("package").join("bridge");
+    std::fs::create_dir_all(&source).unwrap();
+    for client in shellrs::bridge::BridgeClient::ALL {
+        std::fs::write(source.join(client.program()), "binary").unwrap();
+    }
+    let shellas = root.path().join("app").join("shellas");
+    std::fs::create_dir_all(shellas.parent().unwrap()).unwrap();
+    std::fs::write(&shellas, "binary").unwrap();
+    let paths = BridgePaths {
+        folder: root.path().join("data").join("bridge"),
+        shellas,
+        source,
+        version: "1.0.0".into(),
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace
+            .bridge_integration()
+            .update(cx, |bridge, cx| bridge.set_paths(Some(paths.clone()), cx))
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .within("settings")
+            .click(category_row("settings.category.bridge"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let status = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find("bridge-status").label().map(str::to_string)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        status(cx).as_deref(),
+        Some(format!("未部署（{}）", paths.folder.display()).as_str())
+    );
+    // The paths are shown, and copying one needs no deployment.
+    assert_eq!(
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find("bridge-path-xshell")
+                .label()
+                .map(str::to_string)
+        })
+        .unwrap()
+        .as_deref(),
+        Some(
+            paths
+                .program(shellrs::bridge::BridgeClient::Xshell)
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("bridge-deploy", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        status(cx).as_deref(),
+        Some(format!("已部署于 {}", paths.folder.display()).as_str())
+    );
+    assert!(
+        paths
+            .program(shellrs::bridge::BridgeClient::Putty)
+            .is_file()
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("bridge-copy-xshell", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(
+            paths
+                .program(shellrs::bridge::BridgeClient::Xshell)
+                .display()
+                .to_string()
+        )
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("bridge-remove", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        status(cx).as_deref(),
+        Some(format!("未部署（{}）", paths.folder.display()).as_str())
+    );
+    assert!(!paths.folder.exists());
+}
+
 /// Menus are not driven here: a dropdown's item writes the settings store,
 /// so the test writes it the same way and checks what follows.
 #[gpui_kit::test]

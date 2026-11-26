@@ -10,6 +10,7 @@ use shellrs_sync::DeviceId;
 use super::{CatalogIcon, DOCKER_ICON};
 use crate::i18n::t;
 use crate::{
+    bridge::BridgeClient,
     cli::AgentKind,
     docker::{ContainerCommand, ContainerSubject, DockerObject},
     editor::EditorId,
@@ -245,6 +246,12 @@ gpui_kit::actions!(
         RefreshCliIntegration,
         /// Copy the agent skill's text to the clipboard.
         CopyAgentSkill,
+        /// Deploy the bastion bridge programs into the data directory.
+        InstallBridge,
+        /// Remove the deployed bastion bridge programs.
+        RemoveBridge,
+        /// Look again at what of the bastion bridge is deployed.
+        RefreshBridgeIntegration,
         /// Look for a newer ShellRS now.
         CheckForUpdates,
         /// Download the newer ShellRS that was found.
@@ -322,6 +329,11 @@ gpui_kit::actions!(
         ChangeAccountEmail,
     ]
 );
+
+/// Copy one bastion bridge program's path to the clipboard.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct CopyBridgePath(pub BridgeClient);
 
 /// Turn the account's cloud sync on or off, from 设置 › 账号.
 #[derive(Action, Clone, PartialEq, Eq)]

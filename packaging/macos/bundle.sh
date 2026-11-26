@@ -21,6 +21,17 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/shellas"
 chmod 755 "$app/Contents/MacOS/shellas"
+# The bastion bridges, which a bastion host launches in place of Xshell and
+# the like: 设置 › 堡垒机 copies them into the data directory.
+for name in xshell putty securecrt securenetterm; do
+    if [ -f "$(dirname "$binary")/$name" ]; then
+        mkdir -p "$app/Contents/MacOS/bridge"
+        cp "$(dirname "$binary")/$name" "$app/Contents/MacOS/bridge/"
+        chmod 755 "$app/Contents/MacOS/bridge/$name"
+    else
+        echo "warning: no $name beside $binary; the bundle has no bridge for it" >&2
+    fi
+done
 sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$build/g" \
     "$here/Info.plist.in" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null

@@ -77,6 +77,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BuildDir}\shellas.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; The `shellas` command: 设置 › 外部 CLI copies it onto the PATH.
 Source: "{#BuildDir}\shellas-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The bastion bridges. 设置 › 堡垒机 copies them from here into a folder in
+; the user's profile that keeps its path when ShellAs is upgraded.
+Source: "{#BuildDir}\xshell.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
+Source: "{#BuildDir}\putty.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
+Source: "{#BuildDir}\securecrt.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
+Source: "{#BuildDir}\securenetterm.exe"; DestDir: "{app}\bridge"; Flags: ignoreversion
 
 [Icons]
 ; The AppUserModelID ShellAs gives itself (`set_app_identity`, for its
@@ -93,3 +99,6 @@ Filename: "{app}\shellas.exe"; Description: "{cm:LaunchProgram,ShellAs}"; Flags:
 [UninstallDelete]
 ; Files a later version added, which this uninstaller does not list.
 Type: filesandordirs; Name: "{app}"
+; The bastion bridges 设置 › 堡垒机 deployed. Only that folder: the hosts and
+; the settings beside it stay.
+Type: filesandordirs; Name: "{userappdata}\shellas\bridge"
