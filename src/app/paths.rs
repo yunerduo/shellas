@@ -21,6 +21,10 @@ pub const PORTABLE_DATA: &str = "data";
 /// for the PATH (设置 › 外部 CLI).
 pub const PORTABLE_BIN: &str = "bin";
 
+/// The folder under a portable copy's `data` that 设置 › 堡垒机 deploys the
+/// bastion bridges into. A program there belongs to the copy `data` does.
+const PORTABLE_BRIDGE: &str = "bridge";
+
 /// The program a portable copy is started as.
 const PROGRAM: &str = "shellas.exe";
 
@@ -182,9 +186,9 @@ pub fn portable_root() -> Option<&'static Path> {
 }
 
 /// The portable folder `exe` belongs to: its own folder when that has a
-/// `data` folder, or, for the `shellas` command copied into a portable
-/// copy's `bin`, the folder above. Never a folder the setup program
-/// installed into.
+/// `data` folder, the folder above for the `shellas` command copied into a
+/// portable copy's `bin` or a bastion bridge deployed into its
+/// `data\bridge`. Never a folder the setup program installed into.
 pub(crate) fn portable_root_of(exe: &Path) -> Option<PathBuf> {
     let folder = exe.parent()?;
     let above = folder
@@ -193,7 +197,19 @@ pub(crate) fn portable_root_of(exe: &Path) -> Option<PathBuf> {
         .then(|| folder.parent())
         .flatten()
         .filter(|above| above.join(PROGRAM).is_file());
-    [Some(folder), above]
+    // `<root>\data\bridge\xshell.exe`: the folder above `data` is the root.
+    let from_bridge = folder
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PORTABLE_BRIDGE))
+        .then(|| folder.parent())
+        .flatten()
+        .filter(|data| {
+            data.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(PORTABLE_DATA))
+        })
+        .and_then(Path::parent)
+        .filter(|root| root.join(PROGRAM).is_file());
+    [Some(folder), above, from_bridge]
         .into_iter()
         .flatten()
         .find(|root| root.join(PORTABLE_DATA).is_dir() && !root.join(SETUP_UNINSTALLER).exists())
@@ -247,6 +263,18 @@ mod tests {
         fs::create_dir(root.path().join(PORTABLE_DATA)).unwrap();
         fs::write(root.path().join(SETUP_UNINSTALLER), "").unwrap();
         assert_eq!(portable_root_of(&root.path().join("shellas.exe")), None);
+    }
+
+    #[test]
+    fn a_deployed_bridge_finds_the_portable_data() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("shellas.exe"), "").unwrap();
+        let bridge = root.path().join(PORTABLE_DATA).join("bridge");
+        fs::create_dir_all(&bridge).unwrap();
+        assert_eq!(
+            portable_root_of(&bridge.join("xshell.exe")).as_deref(),
+            Some(root.path())
+        );
     }
 
     #[test]
