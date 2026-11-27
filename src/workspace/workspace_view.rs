@@ -23,10 +23,12 @@ use gpui_kit::*;
 use super::editors::describe_files;
 use super::front::follow_focus;
 use crate::account::{
-    AccountEvent, AccountStore, HttpAccountService, LoginMode, ProfileChange, SyncKind,
-    UploadOutcome, account_error, cloud_sync, open_change_email_dialog,
-    open_change_password_dialog, open_login_dialog, open_nickname_dialog,
-    open_sync_password_dialog, upload_error,
+    AccountEvent, AccountStore, HttpAccountService, LoginMode, ProfileChange, RollbackNotice,
+    SyncKeyOp, SyncKind, UploadOutcome, account_error, cloud_sync, open_change_email_dialog,
+    open_change_password_dialog, open_create_sync_key_dialog, open_discard_and_rebuild_dialog,
+    open_login_dialog, open_migrate_dialog, open_nickname_dialog, open_recover_with_code_dialog,
+    open_recovery_code_dialog, open_rollback_confirm_dialog, open_rotate_recovery_dialog,
+    upload_error,
 };
 use crate::analytics::{Analytics, AnalyticsServices, Counter};
 use crate::app::ExplorerDispatch as _;
@@ -34,21 +36,23 @@ use crate::app::{
     CenterTab, ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, ClearTerminal,
     CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal, CloseSettings, CloseTabs,
     CloseTerminal, CloudConfirmOverwrite, CloudKeepBoth, CloudMerge, CloudTakeCloud,
-    CloudTakeLocal, CollapseAllGroups, ConnectGroup, ConnectHost, ConnectHosts, CopyAgentSkill,
-    CopyBridgePath, CopyHostAddress, CopyHostAddresses, CopyHostId, CopyHostIds, CopyTerminal,
-    DeleteGroup, DeleteHost, DeleteHosts, DisconnectTerminal, DismissTerminalFind, DuplicateHost,
+    CloudTakeLocal, CollapseAllGroups, ConfirmCloudRollback, ConnectGroup, ConnectHost,
+    ConnectHosts, CopyAgentSkill, CopyBridgePath, CopyHostAddress, CopyHostAddresses, CopyHostId,
+    CopyHostIds, CopyTerminal, CreateSyncKey, DeleteGroup, DeleteHost, DeleteHosts,
+    DiscardAndRebuildCloudSync, DisconnectTerminal, DismissTerminalFind, DuplicateHost,
     DuplicateHosts, DuplicateTerminal, EditAccountNickname, EditHost, ExpandAllGroups,
     ExplorerAction, ExplorerCommand, ExplorerShortcut, FindInTerminal, FindNextInTerminal,
     FindPreviousInTerminal, FocusSearch, InstallAgentSkill, InstallBridge, InstallCliCommand,
-    MaximizeWindow, MoveHostNode, NewChildGroup, NewGroup, NewHost, NewHostInGroup,
-    NewLocalTerminal, NewTemporaryConnection, OpenAccountSettings, OpenExplorer, OpenExplorerHosts,
-    OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal, RefreshBridgeIntegration,
-    RefreshCliIntegration, RegisterAccount, RemoveAccountAvatar, RemoveAgentSkill, RemoveBridge,
-    RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal,
-    RestoreWindow, SelectAllTerminal, SendBreak, SetCloudSync, SetFileSizeFormat,
-    SetRememberSyncPassword, ShowOrHideApp, SignInAccount, SignOutAccount, ToggleHiddenFiles,
-    ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind, UploadCloudSyncNow, ZoomIn, ZoomOut,
-    ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
+    MaximizeWindow, MigrateCloudSync, MoveHostNode, NewChildGroup, NewGroup, NewHost,
+    NewHostInGroup, NewLocalTerminal, NewTemporaryConnection, OpenAccountSettings, OpenExplorer,
+    OpenExplorerHosts, OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal,
+    RecoverWithCode, RefreshBridgeIntegration, RefreshCliIntegration, RegisterAccount,
+    RemoveAccountAvatar, RemoveAgentSkill, RemoveBridge, RemoveCliCommand, RenameExplorer,
+    RenameGroup, RenameTerminal, RestartLocalTerminal, RestoreWindow, RotateRecoveryCode,
+    SelectAllTerminal, SendBreak, SetCloudSync, SetFileSizeFormat, ShowOrHideApp, SignInAccount,
+    SignOutAccount, ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind,
+    UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut,
+    ZoomTerminalReset,
 };
 use crate::assistant::panel::AssistantPanel;
 use crate::bridge::{BridgeIntegration, BridgePaths};
@@ -270,6 +274,7 @@ pub struct Workspace {
     /// The once-per-launch cloud sync has been started (or skipped because
     /// cloud sync is off), so a later resume event does not start another.
     startup_cloud_sync: bool,
+    pending_rollback: Option<(SyncKind, i64, i64)>,
     /// What the last automatic sync was about to send, as a digest: a change
     /// that does not alter either document (a terminal connecting, a group
     /// expanded) must not start a sync.
@@ -836,6 +841,7 @@ impl Workspace {
             updater,
             announced_update: None,
             startup_cloud_sync: false,
+            pending_rollback: None,
             cloud_sync_digest: None,
             cloud_sync_timer: None,
             sync,
@@ -1799,16 +1805,86 @@ impl Workspace {
             .update(cx, |account, cx| account.set_cloud_sync(enabled, cx));
     }
 
-    fn on_set_remember_sync_password(
+    fn on_create_sync_key(
         &mut self,
-        action: &SetRememberSyncPassword,
-        _: &mut Window,
+        _: &CreateSyncKey,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let enabled = action.enabled;
-        self.account.update(cx, |account, cx| {
-            account.set_remember_sync_password(enabled, cx)
-        });
+        open_create_sync_key_dialog(self.account.clone(), window, cx);
+    }
+
+    fn on_rotate_recovery_code(
+        &mut self,
+        _: &RotateRecoveryCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open_rotate_recovery_dialog(self.account.clone(), window, cx);
+    }
+
+    fn on_recover_with_code(
+        &mut self,
+        _: &RecoverWithCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open_recover_with_code_dialog(self.account.clone(), window, cx);
+    }
+
+    fn on_migrate_cloud_sync(
+        &mut self,
+        _: &MigrateCloudSync,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.cloud_documents(cx) {
+            Ok((settings, hosts)) => {
+                open_migrate_dialog(self.account.clone(), settings, hosts, window, cx);
+            }
+            Err(error) => window.push_notification(Notification::error(error), cx),
+        }
+    }
+
+    fn on_discard_and_rebuild_cloud_sync(
+        &mut self,
+        _: &DiscardAndRebuildCloudSync,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.cloud_documents(cx) {
+            Ok((settings, hosts)) => {
+                open_discard_and_rebuild_dialog(self.account.clone(), settings, hosts, window, cx);
+            }
+            Err(error) => window.push_notification(Notification::error(error), cx),
+        }
+    }
+
+    fn on_confirm_cloud_rollback(
+        &mut self,
+        _: &ConfirmCloudRollback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, local_seen, server_version) =
+            self.pending_rollback.unwrap_or((SyncKind::Hosts, 0, 0));
+        match self.cloud_documents(cx) {
+            Ok((settings, hosts)) => {
+                open_rollback_confirm_dialog(
+                    self.account.clone(),
+                    RollbackNotice {
+                        kind,
+                        local_seen,
+                        server_version,
+                    },
+                    settings,
+                    hosts,
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => window.push_notification(Notification::error(error), cx),
+        }
     }
 
     fn on_upload_cloud_sync_now(
@@ -1983,8 +2059,74 @@ impl Workspace {
                     cx,
                 );
             }
-            AccountEvent::NeedsSyncPassword => {
-                open_sync_password_dialog(self.account.clone(), window, cx);
+            AccountEvent::RecoveryCodeIssued(_) => {
+                // Defer past the triggering dialog's own close (e.g. LoginForm
+                // observing SignedIn) so `close_dialog` cannot dismiss the new
+                // one-time recovery code dialog.
+                let account = self.account.clone();
+                window.defer(cx, move |window, cx| {
+                    if let Some(code) = account.update(cx, |a, _| a.take_pending_recovery_code()) {
+                        open_recovery_code_dialog(code, window, cx);
+                    }
+                });
+            }
+            AccountEvent::SyncKeyNeedsRewrap => {
+                window
+                    .push_notification(Notification::error(t!("account.notify.needs_rewrap")), cx);
+            }
+            AccountEvent::MigrationRequired => {
+                window.push_notification(
+                    Notification::warning(t!("account.notify.migration_required")),
+                    cx,
+                );
+            }
+            AccountEvent::ServerRollbackDetected {
+                kind,
+                local_seen,
+                server_version,
+            } => {
+                self.pending_rollback = Some((*kind, *local_seen, *server_version));
+                if let Ok((settings, hosts)) = self.cloud_documents(cx) {
+                    open_rollback_confirm_dialog(
+                        self.account.clone(),
+                        RollbackNotice {
+                            kind: *kind,
+                            local_seen: *local_seen,
+                            server_version: *server_version,
+                        },
+                        settings,
+                        hosts,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AccountEvent::SyncKeyOperationFinished { operation, result } => match result {
+                Ok(()) => {
+                    let message = match operation {
+                        SyncKeyOp::Create => t!("account.notify.key_created"),
+                        SyncKeyOp::RotateRecovery => t!("account.notify.recovery_rotated"),
+                        SyncKeyOp::RecoverWithCode => t!("account.notify.recovered"),
+                        SyncKeyOp::Migrate => t!("account.notify.migrated"),
+                        SyncKeyOp::DiscardAndRebuild => t!("account.notify.discarded_rebuilt"),
+                    };
+                    window.push_notification(Notification::success(message), cx);
+                    if matches!(operation, SyncKeyOp::RecoverWithCode | SyncKeyOp::Create)
+                        && self.account.read(cx).snapshot().cloud_sync
+                    {
+                        self.start_cloud_sync(window, cx);
+                    }
+                }
+                Err(error) => {
+                    window.push_notification(Notification::error(account_error(error)), cx);
+                }
+            },
+            // A recovery or key update may open what the last comparison could
+            // not, so the comparison is made again instead of waiting for a restart.
+            AccountEvent::CloudDecisionDropped => {
+                if self.account.read(cx).snapshot().cloud_sync {
+                    self.start_cloud_sync(window, cx);
+                }
             }
             AccountEvent::CloudUploadFinished(outcomes) => {
                 if outcomes.is_empty() {
@@ -2145,8 +2287,8 @@ impl Workspace {
                             )
                         }),
                 )
-                .footer(
-                    DialogFooter::new()
+                .footer({
+                    let footer = DialogFooter::new()
                         .child(
                             Button::new("account-conflict-later")
                                 .ghost()
@@ -2184,8 +2326,21 @@ impl Workspace {
                                     window.dispatch_action(Box::new(CloudTakeLocal), cx);
                                     window.close_dialog(cx);
                                 }),
-                        ),
-                )
+                        );
+                    if unreadable {
+                        footer.child(
+                            Button::new("account-conflict-recover")
+                                .outline()
+                                .label(t!("settings.account.action.recover_with_code"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    window.dispatch_action(Box::new(RecoverWithCode), cx);
+                                }),
+                        )
+                    } else {
+                        footer
+                    }
+                })
         });
     }
 
@@ -2201,16 +2356,36 @@ impl Workspace {
         let settings = decision
             .settings
             .as_ref()
+            .filter(|side| side.plaintext.is_some())
             .and_then(|side| side.plaintext.clone());
         let hosts = decision
             .hosts
             .as_ref()
+            .filter(|side| side.plaintext.is_some())
             .and_then(|side| side.plaintext.clone());
+        // Nothing to put on this computer: the copies are there but sealed
+        // with another password. Saying "applied" would be a lie, and the
+        // versions must not move — the next sync has to offer this again.
+        if settings.is_none() && hosts.is_none() {
+            window.push_notification(
+                Notification::error(t!("account.sync_conflict.unreadable")),
+                cx,
+            );
+            return;
+        }
         if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), window, cx) {
             return;
         }
         self.account
             .update(cx, |account, cx| account.adopt_decision(cx));
+        // One document arrived, the other is still sealed: say so instead of
+        // letting the success above stand for both.
+        if decision.unreadable() {
+            window.push_notification(
+                Notification::warning(t!("account.sync_conflict.partly_applied")),
+                cx,
+            );
+        }
     }
 
     fn on_cloud_merge(&mut self, _: &CloudMerge, window: &mut Window, cx: &mut Context<Self>) {
@@ -4250,7 +4425,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_register_account))
             .on_action(cx.listener(Self::on_sign_out_account))
             .on_action(cx.listener(Self::on_set_cloud_sync))
-            .on_action(cx.listener(Self::on_set_remember_sync_password))
+            .on_action(cx.listener(Self::on_create_sync_key))
+            .on_action(cx.listener(Self::on_rotate_recovery_code))
+            .on_action(cx.listener(Self::on_recover_with_code))
+            .on_action(cx.listener(Self::on_migrate_cloud_sync))
+            .on_action(cx.listener(Self::on_discard_and_rebuild_cloud_sync))
+            .on_action(cx.listener(Self::on_confirm_cloud_rollback))
             .on_action(cx.listener(Self::on_upload_cloud_sync_now))
             .on_action(cx.listener(Self::on_change_account_avatar))
             .on_action(cx.listener(Self::on_remove_account_avatar))

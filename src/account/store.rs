@@ -14,19 +14,29 @@ use gpui_kit::{AppContext as _, Context, EventEmitter};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::cloud_sync;
+use super::cloud_sync::{self, Dek, RecoveryCodeProblem};
 use super::gravatar;
-use super::model::{AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync};
+use super::model::{
+    AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync, CloudSyncStatus,
+};
 use super::remote_avatar;
 use crate::settings::ConfigSection;
 
 use super::service::{
-    AccountError, DocumentReply, MAX_AVATAR_BYTES, MeReply, ProfileReply, SharedAccountService,
+    AccountError, DocumentReply, MAX_AVATAR_BYTES, MeReply, ProfileReply, RecoveryKeyData,
+    RewrapVia, ServerSyncKey, SharedAccountService, SyncKey, SyncKeyRequest, SyncKeyUpload,
     SyncKind, UploadError,
 };
 use crate::app::{avatars_dir, data_dir};
 use crate::i18n::t;
-use crate::secrets::{SecretRef, SharedSecretStore};
+use crate::secrets::{
+    InMemoryDekCache, NoDekCache, SecretRef, SharedDekCache, SharedSecretStore, system_dek_cache,
+};
+
+/// Consecutive failed local recovery-code attempts before temporary lockout.
+const RECOVERY_MAX_ATTEMPTS: u32 = 5;
+/// Local recovery-code lockout duration in seconds (5 minutes).
+const RECOVERY_LOCK_SECS: i64 = 300;
 
 /// One cloud document a sync compared with the local copy.
 #[derive(Clone, Debug)]
@@ -65,6 +75,43 @@ impl CloudDecision {
     pub fn hosts_base(&self) -> Option<i64> {
         self.hosts.as_ref().map(|side| side.version)
     }
+
+    /// The version to record as applied: only a copy this computer could
+    /// actually open counts. A side sealed with another password was never
+    /// put on this computer, and marking it applied would make the next sync
+    /// skip it for good — the cloud copy would never arrive.
+    pub fn applied_settings_version(&self) -> Option<i64> {
+        self.settings
+            .as_ref()
+            .filter(|side| side.plaintext.is_some())
+            .map(|side| side.version)
+    }
+
+    pub fn applied_hosts_version(&self) -> Option<i64> {
+        self.hosts
+            .as_ref()
+            .filter(|side| side.plaintext.is_some())
+            .map(|side| side.version)
+    }
+}
+
+/// Which asynchronous sync-key operation completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncKeyOp {
+    Create,
+    RotateRecovery,
+    RecoverWithCode,
+    Migrate,
+    DiscardAndRebuild,
+}
+
+/// Why unlocking the DEK locally with a recovery code failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryUnlockError {
+    InvalidCode(RecoveryCodeProblem),
+    RateLimited { remaining_secs: u64 },
+    NoRecoveryKey,
+    UnwrapFailed,
 }
 
 /// What happened outside the store's own state, for the workspace to turn
@@ -77,9 +124,30 @@ pub enum AccountEvent {
     /// stored: the server does not take that field yet. Worth saying, not
     /// worth failing over.
     PhoneNotApplied,
-    /// An upload is waiting for the cloud sync password, which is only in
-    /// memory after a restart.
-    NeedsSyncPassword,
+    /// One-time formatted 24-character recovery code (`XXXX-XXXX-...`) issued
+    /// after registration, DEK creation, or recovery rotation. Must be shown
+    /// once with explicit user confirmation.
+    RecoveryCodeIssued(Zeroizing<String>),
+    /// Login or migration detected that `sync_key` cannot be unwrapped with
+    /// the current login password; local `crypto=2` uploads are blocked and
+    /// `needs_rewrap` has been reported to the server.
+    SyncKeyNeedsRewrap,
+    /// Legacy `crypto=1` documents exist on the server and require one-time
+    /// migration or explicit discard & rebuild.
+    MigrationRequired,
+    /// Server returned a document version smaller than the highest version
+    /// previously observed on this computer. Sync is paused until confirmed.
+    ServerRollbackDetected {
+        kind: SyncKind,
+        local_seen: i64,
+        server_version: i64,
+    },
+    /// An async DEK operation (`create`, `rotate_recovery`, `recover`,
+    /// `migrate`, `discard_and_rebuild`) finished.
+    SyncKeyOperationFinished {
+        operation: SyncKeyOp,
+        result: Result<(), AccountError>,
+    },
     /// One upload operation finished: every document it queued, and how
     /// each came out, in the order they were sent.
     CloudUploadFinished(Vec<UploadOutcome>),
@@ -87,14 +155,17 @@ pub enum AccountEvent {
     /// The cloud and this computer differ. One dialog decides both
     /// documents.
     CloudDecisionReady(CloudDecision),
+    /// A new key made the last comparison stale: the copies it could not open
+    /// may open now, so the workspace syncs again.
+    CloudDecisionDropped,
     /// This computer had no connections, so the cloud copy replaced it
     /// without asking.
     CloudAdopted {
         settings: Option<Vec<u8>>,
         hosts: Option<Vec<u8>>,
     },
-    /// A session resumed at start-up, token and profile in hand. The
-    /// workspace starts the once-per-launch cloud sync from here.
+    /// A session resumed or signed in. The workspace starts the once-per-launch
+    /// cloud sync from here.
     SignedIn,
     /// 改密码 succeeded: the server ended every session, this computer's
     /// included, so the account is signed out again.
@@ -153,10 +224,36 @@ pub struct AccountStore {
     profile: Option<AccountProfile>,
     phase: AccountPhase,
     token: Option<Zeroizing<String>>,
-    /// The password the token was obtained with, reused as the cloud sync
-    /// password for this session. Never written anywhere unless the user
-    /// asked to remember it.
-    sync_password: Option<Zeroizing<String>>,
+    /// Unlocked per-account DEK in memory. Zeroized on drop; never logged.
+    dek: Option<Dek>,
+    /// Per-account DEK cache in the system keychain (`shellas-dek:<account>`).
+    dek_cache: SharedDekCache,
+    /// Whether `dek_cache` was explicitly injected (e.g. by tests).
+    dek_cache_injected: bool,
+    /// Tri-state `sync_key` from the server's latest auth/me reply.
+    server_sync_key: ServerSyncKey,
+    /// Display-only `dek_state` reported by the server (`""` or `"needs_rewrap"`).
+    dek_state: String,
+    /// Account-level switch from admin; false greys out cloud sync.
+    sync_enabled: bool,
+    /// Whether self-service password reset is enabled by admin.
+    allow_self_reset: bool,
+    /// True when `sync_key` could not be unwrapped with the login password or
+    /// server reported `needs_rewrap`. Blocks all local `crypto=2` uploads.
+    needs_rewrap: bool,
+    /// True when legacy `crypto=1` documents were detected on the server.
+    migration_required: bool,
+    /// True when `sync_key` became `null` after previously being configured.
+    data_cleared: bool,
+    /// True when server returned a document version smaller than locally seen.
+    rollback_detected: bool,
+    /// Last sync error message for the status area.
+    last_sync_error: Option<String>,
+    /// One-time formatted recovery code held until the UI takes/displays it.
+    pending_recovery_code: Option<Zeroizing<String>>,
+    /// Derived v1 key used ONLY when talking to a legacy server (`sync_key`
+    /// absent in JSON). Never used on new servers.
+    legacy_key: Option<Zeroizing<[u8; 32]>>,
     login_error: Option<AccountError>,
     notice: Option<AccountNotice>,
     services: Option<SharedAccountService>,
@@ -169,7 +266,7 @@ pub struct AccountStore {
     /// The documents a sync found differing, held until the user picks one
     /// of the four answers.
     decision: Option<CloudDecision>,
-    /// A sync waiting for the password prompt, set by a start-up sync.
+    /// A sync waiting to run.
     queued_sync: Option<(Option<Vec<u8>>, Vec<u8>)>,
     /// A sync is comparing or downloading; no second one starts on top.
     syncing: bool,
@@ -189,30 +286,42 @@ pub struct AccountStore {
 
 impl EventEmitter<AccountEvent> for AccountStore {}
 
+/// Which key material a sync run uses.
+enum SyncKeyMaterial {
+    Dek(Dek),
+    Legacy(Zeroizing<[u8; 32]>),
+}
+
 /// What one sync saw, gathered off the UI thread.
 struct SyncReport {
     local_settings: Option<Vec<u8>>,
     local_hosts: Vec<u8>,
     /// No saved hosts or groups, so the cloud may replace this computer.
     local_empty: bool,
-    /// Cloud documents that exist, with the plaintext when the password in
-    /// hand opens them.
+    /// Cloud documents that exist, with the plaintext when the key in hand
+    /// opens them.
     cloud: Vec<(SyncKind, CloudSide)>,
     /// Documents the cloud did not have, now there as their first version.
     uploaded: Vec<(SyncKind, DocumentReply)>,
     failures: Vec<(SyncKind, UploadError)>,
+    /// Legacy `crypto=1` document encountered on a DEK-capable server.
+    migration_required: bool,
+    /// Server returned a version smaller than `last_seen_*_version`.
+    rollback: Option<(SyncKind, i64, i64)>,
 }
 
 /// Compare both documents with the cloud, one after the other, without
 /// touching what is up there: a version-0 base is answered with the latest
 /// metadata instead of being written.
+#[allow(clippy::too_many_arguments)]
 fn sync_documents(
     service: SharedAccountService,
     token: Zeroizing<String>,
-    password: Zeroizing<String>,
-    salt: String,
+    key: SyncKeyMaterial,
     settings: Option<Vec<u8>>,
     hosts: Vec<u8>,
+    last_seen_settings: Option<i64>,
+    last_seen_hosts: Option<i64>,
 ) -> SyncReport {
     let mut report = SyncReport {
         local_settings: settings.clone(),
@@ -221,37 +330,30 @@ fn sync_documents(
         cloud: Vec::new(),
         uploaded: Vec::new(),
         failures: Vec::new(),
+        migration_required: false,
+        rollback: None,
     };
-    match cloud_sync::derive_key(password.as_str(), &salt) {
-        Ok(key) => {
-            if let Some(settings) = settings.as_deref() {
-                sync_one(
-                    &service,
-                    token.as_str(),
-                    &key,
-                    SyncKind::Settings,
-                    settings,
-                    &mut report,
-                );
-            }
-            sync_one(
-                &service,
-                token.as_str(),
-                &key,
-                SyncKind::Hosts,
-                &hosts,
-                &mut report,
-            );
-        }
-        Err(error) => {
-            let error = AccountError::Server(error.to_string());
-            report
-                .failures
-                .push((SyncKind::Settings, UploadError::Other(error.clone())));
-            report
-                .failures
-                .push((SyncKind::Hosts, UploadError::Other(error)));
-        }
+    if let Some(settings) = settings.as_deref() {
+        sync_one(
+            &service,
+            token.as_str(),
+            &key,
+            SyncKind::Settings,
+            settings,
+            last_seen_settings,
+            &mut report,
+        );
+    }
+    if report.rollback.is_none() && !report.migration_required {
+        sync_one(
+            &service,
+            token.as_str(),
+            &key,
+            SyncKind::Hosts,
+            &hosts,
+            last_seen_hosts,
+            &mut report,
+        );
     }
     report
 }
@@ -259,47 +361,99 @@ fn sync_documents(
 fn sync_one(
     service: &SharedAccountService,
     token: &str,
-    key: &Zeroizing<[u8; 32]>,
+    key: &SyncKeyMaterial,
     kind: SyncKind,
     plaintext: &[u8],
+    last_seen_version: Option<i64>,
     report: &mut SyncReport,
 ) {
-    let sealed = match cloud_sync::seal(key, plaintext) {
-        Ok(sealed) => sealed,
-        Err(error) => {
-            report.failures.push((
-                kind,
-                UploadError::Other(AccountError::Server(error.to_string())),
-            ));
-            return;
-        }
+    let (crypto, sealed) = match key {
+        SyncKeyMaterial::Dek(dek) => match cloud_sync::seal_with_dek(dek, kind, plaintext) {
+            Ok(sealed) => (2u8, sealed),
+            Err(error) => {
+                report.failures.push((
+                    kind,
+                    UploadError::Other(AccountError::Server(error.to_string())),
+                ));
+                return;
+            }
+        },
+        SyncKeyMaterial::Legacy(legacy) => match cloud_sync::seal(legacy, plaintext) {
+            Ok(sealed) => (1u8, sealed),
+            Err(error) => {
+                report.failures.push((
+                    kind,
+                    UploadError::Other(AccountError::Server(error.to_string())),
+                ));
+                return;
+            }
+        },
     };
     let digest = cloud_sync::sha256_hex(&sealed);
-    match service.upload_document(token, kind, sealed.clone(), &digest, Some(0)) {
+    match service.upload_document(token, kind, sealed.clone(), &digest, Some(0), crypto) {
         Ok(reply) => report.uploaded.push((kind, reply)),
         // No document of this kind yet: the probe found an empty cloud, so
         // this upload is the real first version.
         Err(UploadError::Conflict { latest: None }) => {
-            match service.upload_document(token, kind, sealed, &digest, None) {
+            if let Some(seen) = last_seen_version
+                && seen > 0
+            {
+                report.rollback = Some((kind, seen, 0));
+                return;
+            }
+            match service.upload_document(token, kind, sealed, &digest, None, crypto) {
                 Ok(reply) => report.uploaded.push((kind, reply)),
                 Err(error) => report.failures.push((kind, error)),
             }
         }
         Err(UploadError::Conflict {
             latest: Some(latest),
-        }) => match service.download_document(token, kind, latest.version) {
-            Ok(sealed) => {
-                let plaintext = cloud_sync::open(key, &sealed).ok();
-                report.cloud.push((
-                    kind,
-                    CloudSide {
-                        version: latest.version,
-                        plaintext,
-                    },
-                ));
+        }) => {
+            if let Some(seen) = last_seen_version
+                && latest.version < seen
+            {
+                report.rollback = Some((kind, seen, latest.version));
+                return;
             }
-            Err(error) => report.failures.push((kind, UploadError::Other(error))),
-        },
+            if matches!(key, SyncKeyMaterial::Dek(_)) && latest.crypto == Some(1) {
+                report.migration_required = true;
+                return;
+            }
+            match service.download_document(token, kind, latest.version) {
+                Ok(downloaded) => {
+                    if matches!(key, SyncKeyMaterial::Dek(_)) && downloaded.crypto == 1 {
+                        report.migration_required = true;
+                        return;
+                    }
+                    let plaintext = match key {
+                        SyncKeyMaterial::Dek(dek) => cloud_sync::open_document(
+                            downloaded.crypto,
+                            kind,
+                            Some(dek),
+                            None,
+                            &downloaded.bytes,
+                        )
+                        .ok(),
+                        SyncKeyMaterial::Legacy(legacy) => cloud_sync::open_document(
+                            downloaded.crypto,
+                            kind,
+                            None,
+                            Some(legacy),
+                            &downloaded.bytes,
+                        )
+                        .ok(),
+                    };
+                    report.cloud.push((
+                        kind,
+                        CloudSide {
+                            version: latest.version,
+                            plaintext,
+                        },
+                    ));
+                }
+                Err(error) => report.failures.push((kind, UploadError::Other(error))),
+            }
+        }
         Err(error) => report.failures.push((kind, error)),
     }
 }
@@ -321,6 +475,67 @@ fn side_differs(kind: SyncKind, local: Option<&[u8]>, side: &Option<CloudSide>) 
     }
 }
 
+/// Result of unlocking or provisioning the DEK on a background thread during
+/// login / register / resume.
+enum UnlockOutcome {
+    Unlocked(Dek),
+    NeedsRewrap,
+    Unset,
+    Legacy(Zeroizing<[u8; 32]>),
+    Locked,
+}
+
+/// Generate a fresh DEK + recovery code and wrap both for `PUT /me/sync-key`
+/// (`mode=create`) or `POST /auth/register`.
+fn build_fresh_sync_key(
+    login_password: &str,
+) -> Result<(Dek, cloud_sync::RecoveryCode, SyncKeyUpload), AccountError> {
+    let dek = Dek::generate();
+    let dek_salt = cloud_sync::generate_salt();
+    let login_kek = cloud_sync::derive_key(login_password, &dek_salt)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    let dek_ct = cloud_sync::wrap_dek(&login_kek, &dek)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+
+    let recovery_code = cloud_sync::generate_recovery_code();
+    let recovery_salt = cloud_sync::generate_salt();
+    let rec_kek = cloud_sync::derive_recovery_key(&recovery_code.normalized(), &recovery_salt)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    let rec_ct = cloud_sync::wrap_dek_recovery(&rec_kek, &dek)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+
+    let upload = SyncKeyUpload {
+        version: 1,
+        ciphertext: dek_ct,
+        salt: dek_salt,
+        recovery: Some(RecoveryKeyData {
+            ciphertext: rec_ct,
+            salt: recovery_salt,
+        }),
+    };
+    Ok((dek, recovery_code, upload))
+}
+
+/// Re-wrap an existing DEK with `new_password` + a fresh salt, omitting
+/// `recovery` so the server leaves `recovery_*` untouched (contract §4.4/4.5/4.6).
+fn rewrap_dek_for_password(dek: &Dek, new_password: &str) -> Result<SyncKeyUpload, AccountError> {
+    let salt = cloud_sync::generate_salt();
+    let kek = cloud_sync::derive_key(new_password, &salt)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    let ciphertext =
+        cloud_sync::wrap_dek(&kek, dek).map_err(|error| AccountError::Server(error.to_string()))?;
+    Ok(SyncKeyUpload {
+        version: 1,
+        ciphertext,
+        salt,
+        recovery: None,
+    })
+}
+
+fn now_unix_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
 impl AccountStore {
     pub fn new(path: Option<PathBuf>, secrets: SharedSecretStore, cx: &mut Context<Self>) -> Self {
         let profile = match path.as_deref().map(AccountProfile::load) {
@@ -340,12 +555,32 @@ impl AccountStore {
             .filter(|profile| profile.avatar.is_none())
             .and_then(|profile| profile.avatar_url.as_deref())
             .and_then(remote_avatar::cached);
+        let dek_cache: SharedDekCache = if !secrets.is_available() {
+            std::sync::Arc::new(NoDekCache)
+        } else if path.is_some() {
+            system_dek_cache()
+        } else {
+            std::sync::Arc::new(InMemoryDekCache::default())
+        };
         Self {
             path,
             profile,
             phase: AccountPhase::SignedOut,
             token: None,
-            sync_password: None,
+            dek: None,
+            dek_cache,
+            dek_cache_injected: false,
+            server_sync_key: ServerSyncKey::Unsupported,
+            dek_state: String::new(),
+            sync_enabled: true,
+            allow_self_reset: true,
+            needs_rewrap: false,
+            migration_required: false,
+            data_cleared: false,
+            rollback_detected: false,
+            last_sync_error: None,
+            pending_recovery_code: None,
+            legacy_key: None,
             login_error: None,
             notice: None,
             services: None,
@@ -361,6 +596,13 @@ impl AccountStore {
             server_avatar,
             server_avatar_for: None,
         }
+    }
+
+    /// Inject a custom per-account DEK cache (e.g. `InMemoryDekCache` or
+    /// `NoDekCache` in tests).
+    pub fn set_dek_cache(&mut self, cache: SharedDekCache) {
+        self.dek_cache = cache;
+        self.dek_cache_injected = true;
     }
 
     pub fn set_services(&mut self, services: SharedAccountService, cx: &mut Context<Self>) {
@@ -382,11 +624,43 @@ impl AccountStore {
         self.token.clone()
     }
 
+    /// Whether a DEK is currently unlocked in memory.
+    pub fn has_dek(&self) -> bool {
+        self.dek.is_some()
+    }
+
+    /// The server's latest tri-state `sync_key`.
+    pub fn server_sync_key(&self) -> &ServerSyncKey {
+        &self.server_sync_key
+    }
+
+    /// Seconds remaining in the local recovery-code lockout (0 when unlocked).
+    pub fn recovery_lock_remaining_secs(&self) -> u64 {
+        self.recovery_lock_remaining_at(now_unix_secs())
+    }
+
+    fn recovery_lock_remaining_at(&self, now: i64) -> u64 {
+        self.profile
+            .as_ref()
+            .and_then(|profile| profile.recovery_locked_until)
+            .map(|until| (until - now).max(0) as u64)
+            .unwrap_or(0)
+    }
+
+    /// Take the one-time formatted recovery code issued after registration,
+    /// DEK creation, or recovery rotation.
+    pub fn take_pending_recovery_code(&mut self) -> Option<Zeroizing<String>> {
+        self.pending_recovery_code.take()
+    }
+
     /// Where `account.json` lives. Production attaches it once the workspace
     /// is built; UI tests never do, so nothing reads or writes the real
     /// account file.
     pub fn attach(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.path = path;
+        if self.path.is_some() && !self.dek_cache_injected && self.secrets.is_available() {
+            self.dek_cache = system_dek_cache();
+        }
         match self.path.as_deref().map(AccountProfile::load) {
             Some(Ok(profile)) => self.profile = Some(profile),
             Some(Err(error)) => {
@@ -409,6 +683,41 @@ impl AccountStore {
             .and_then(remote_avatar::cached);
         self.server_avatar_for = None;
         cx.notify();
+    }
+
+    fn compute_cloud_sync_status(&self) -> CloudSyncStatus {
+        if !self.is_signed_in() {
+            return CloudSyncStatus::SignedOut;
+        }
+        if !self.sync_enabled {
+            return CloudSyncStatus::DisabledByAdmin;
+        }
+        if self.server_sync_key == ServerSyncKey::Unsupported {
+            return CloudSyncStatus::LegacyServer;
+        }
+        if self.needs_rewrap {
+            return CloudSyncStatus::NeedsRewrap;
+        }
+        if self.migration_required {
+            return CloudSyncStatus::MigrationRequired;
+        }
+        match &self.server_sync_key {
+            ServerSyncKey::Unset => {
+                if self.data_cleared {
+                    CloudSyncStatus::DataCleared
+                } else {
+                    CloudSyncStatus::Unset
+                }
+            }
+            ServerSyncKey::Set(_) => {
+                if self.dek.is_some() {
+                    CloudSyncStatus::Unlocked
+                } else {
+                    CloudSyncStatus::LockedNeedsRelogin
+                }
+            }
+            ServerSyncKey::Unsupported => CloudSyncStatus::LegacyServer,
+        }
     }
 
     pub fn phase(&self) -> AccountPhase {
@@ -454,6 +763,8 @@ impl AccountStore {
 
     pub fn snapshot(&self) -> AccountSnapshot {
         let signed_in = self.is_signed_in();
+        let cloud_sync_status = self.compute_cloud_sync_status();
+        let keychain_available = self.dek_cache.is_available();
         match (self.profile.as_ref(), signed_in) {
             (Some(profile), true) => AccountSnapshot {
                 phase: self.phase,
@@ -477,17 +788,26 @@ impl AccountStore {
                     .as_ref()
                     .map(|sections| sections.iter().copied().collect())
                     .unwrap_or_else(ConfigSection::default_selection),
-                remember_sync_password: profile.remember_sync_password,
                 quota_bytes: profile.quota_bytes,
                 used_bytes: profile.used_bytes,
                 settings_version: profile.settings_version,
                 hosts_version: profile.hosts_version,
                 last_sync_at: profile.last_sync_at.clone(),
-                sync_stale: profile.sync_stale,
+                cloud_sync_status,
+                sync_enabled: self.sync_enabled,
+                allow_self_reset: self.allow_self_reset,
+                has_recovery: profile.has_recovery,
+                sync_key_set_at: profile.sync_key_set_at.clone(),
+                dek_unlocked: self.dek.is_some(),
+                keychain_available,
+                last_sync_error: self.last_sync_error.clone(),
+                rollback_detected: self.rollback_detected,
                 notice: self.notice,
             },
             _ => AccountSnapshot {
                 phase: self.phase,
+                cloud_sync_status,
+                keychain_available,
                 notice: self.notice,
                 ..AccountSnapshot::default()
             },
@@ -495,8 +815,9 @@ impl AccountStore {
     }
 
     /// Read the token from the keychain and ask the server who it belongs
-    /// to. With no token, the keychain unavailable or the server off the
-    /// network, this leaves the store signed out and says nothing else.
+    /// to. If the account has a DEK configured, attempt to load the cached
+    /// DEK from the per-account keychain slot (`shellas-dek:<username>`); if
+    /// absent, stay in `LockedNeedsRelogin` without prompting for a password.
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         if self.token.is_some() || self.phase != AccountPhase::SignedOut {
             return;
@@ -505,6 +826,7 @@ impl AccountStore {
             return;
         };
         let secrets = self.secrets.clone();
+        let dek_cache = self.dek_cache.clone();
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move { secrets.get(&SecretRef::AccountToken) })
@@ -513,17 +835,43 @@ impl AccountStore {
                 return;
             };
             let request = token.clone();
-            let result = cx
-                .background_spawn(async move { service.me(request.as_str()) })
+            let (result, unlock) = cx
+                .background_spawn(async move {
+                    let result = service.me(request.as_str());
+                    let unlock = match &result {
+                        Ok(me) => match &me.sync_key {
+                            ServerSyncKey::Set(_) => {
+                                if me.dek_state == "needs_rewrap" {
+                                    UnlockOutcome::NeedsRewrap
+                                } else {
+                                    match dek_cache
+                                        .get(&me.username)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|b64| Dek::from_base64(b64.as_str()).ok())
+                                    {
+                                        Some(dek) => UnlockOutcome::Unlocked(dek),
+                                        None => UnlockOutcome::Locked,
+                                    }
+                                }
+                            }
+                            ServerSyncKey::Unset => UnlockOutcome::Unset,
+                            ServerSyncKey::Unsupported => UnlockOutcome::Locked,
+                        },
+                        Err(_) => UnlockOutcome::Locked,
+                    };
+                    (result, unlock)
+                })
                 .await;
-            this.update(cx, |store, cx| store.apply_me(result, token, cx))
+            this.update(cx, |store, cx| store.apply_me(result, token, unlock, cx))
                 .ok();
         })
         .detach();
     }
 
-    /// Sign in with the account server. The password is kept in memory as
-    /// the cloud sync password; the token goes to the keychain.
+    /// Sign in with the account server. If `sync_key` is present, unwrap the
+    /// DEK immediately with the login password and cache it per account; if
+    /// unwrapping fails, stop `crypto=2` uploads and report `needs_rewrap`.
     pub fn login(&mut self, username: String, password: Zeroizing<String>, cx: &mut Context<Self>) {
         if self.phase == AccountPhase::SigningIn {
             return;
@@ -538,21 +886,64 @@ impl AccountStore {
         self.notice = None;
         cx.notify();
         let request_username = username.trim().to_string();
-        let request_password = password.clone();
+        let dek_cache = self.dek_cache.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, unlock) = cx
                 .background_spawn(async move {
-                    service.login(&request_username, request_password.as_str())
+                    let result = service.login(&request_username, password.as_str());
+                    let unlock = match &result {
+                        Ok(reply) => match &reply.user.sync_key {
+                            ServerSyncKey::Set(sync_key) => {
+                                match cloud_sync::derive_key(password.as_str(), &sync_key.salt)
+                                    .and_then(|kek| {
+                                        cloud_sync::unwrap_dek(&kek, &sync_key.ciphertext)
+                                    }) {
+                                    Ok(dek) => {
+                                        let encoded = dek.to_base64();
+                                        let _ =
+                                            dek_cache.set(&reply.user.username, encoded.as_str());
+                                        UnlockOutcome::Unlocked(dek)
+                                    }
+                                    Err(_) => {
+                                        let _ = service.report_sync_state(
+                                            reply.token.as_str(),
+                                            "needs_rewrap",
+                                        );
+                                        UnlockOutcome::NeedsRewrap
+                                    }
+                                }
+                            }
+                            ServerSyncKey::Unset => UnlockOutcome::Unset,
+                            ServerSyncKey::Unsupported => {
+                                if !reply.user.sync_salt.is_empty() {
+                                    match cloud_sync::derive_key(
+                                        password.as_str(),
+                                        &reply.user.sync_salt,
+                                    ) {
+                                        Ok(key) => UnlockOutcome::Legacy(key),
+                                        Err(_) => UnlockOutcome::Locked,
+                                    }
+                                } else {
+                                    UnlockOutcome::Locked
+                                }
+                            }
+                        },
+                        Err(_) => UnlockOutcome::Locked,
+                    };
+                    (result, unlock)
                 })
                 .await;
             this.update(cx, |store, cx| {
-                store.apply_auth(result, true, Some(password), cx)
+                store.apply_auth(result, true, unlock, None, cx)
             })
             .ok();
         })
         .detach();
     }
 
+    /// Register a new account. Generates a fresh DEK and 24-character recovery
+    /// code, wraps both, and submits `sync_key` with registration. On success
+    /// the DEK is unlocked immediately and `RecoveryCodeIssued` is emitted.
     pub fn register(
         &mut self,
         username: String,
@@ -575,22 +966,57 @@ impl AccountStore {
         self.notice = None;
         cx.notify();
         let request_username = username.trim().to_string();
-        let request_password = password.clone();
         let request_email = email.trim().to_string();
         let request_phone = phone.trim().to_string();
         let request_code = verification_code
             .map(|code| code.trim().to_string())
             .filter(|code| !code.is_empty());
+        let dek_cache = self.dek_cache.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, unlock, issued_recovery) = cx
                 .background_spawn(async move {
-                    service.register(
+                    let (dek, recovery_code, sync_key_upload) =
+                        match build_fresh_sync_key(password.as_str()) {
+                            Ok(built) => built,
+                            Err(error) => return (Err(error), UnlockOutcome::Locked, None),
+                        };
+                    let result = service.register(
                         &request_username,
-                        request_password.as_str(),
+                        password.as_str(),
                         (!request_email.is_empty()).then_some(request_email.as_str()),
                         (!request_phone.is_empty()).then_some(request_phone.as_str()),
                         request_code.as_deref(),
-                    )
+                        Some(&sync_key_upload),
+                    );
+                    match &result {
+                        Ok(reply) => match &reply.auth.user.sync_key {
+                            ServerSyncKey::Set(_) => {
+                                let encoded = dek.to_base64();
+                                let _ = dek_cache.set(&reply.auth.user.username, encoded.as_str());
+                                (
+                                    result,
+                                    UnlockOutcome::Unlocked(dek),
+                                    Some(recovery_code.formatted()),
+                                )
+                            }
+                            ServerSyncKey::Unsupported => {
+                                let legacy = if !reply.auth.user.sync_salt.is_empty() {
+                                    cloud_sync::derive_key(
+                                        password.as_str(),
+                                        &reply.auth.user.sync_salt,
+                                    )
+                                    .ok()
+                                    .map(UnlockOutcome::Legacy)
+                                    .unwrap_or(UnlockOutcome::Locked)
+                                } else {
+                                    UnlockOutcome::Locked
+                                };
+                                (result, legacy, None)
+                            }
+                            ServerSyncKey::Unset => (result, UnlockOutcome::Unset, None),
+                        },
+                        Err(_) => (result, UnlockOutcome::Locked, None),
+                    }
                 })
                 .await;
             let phone_used = result
@@ -601,7 +1027,8 @@ impl AccountStore {
                 store.apply_auth(
                     result.map(|reply| reply.auth),
                     phone_used,
-                    Some(password),
+                    unlock,
+                    issued_recovery,
                     cx,
                 )
             })
@@ -614,11 +1041,16 @@ impl AccountStore {
     /// settings are not the account's. Only the cloud features stop.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         let token = self.token.take();
+        let username = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.username.clone())
+            .filter(|name| !name.is_empty());
         self.phase = AccountPhase::SignedOut;
         self.profile = None;
         self.login_error = None;
         self.notice = None;
-        self.sync_password = None;
+        self.clear_dek_state();
         self.pending.clear();
         self.batch.clear();
         self.decision = None;
@@ -631,6 +1063,9 @@ impl AccountStore {
         self.server_avatar_for = None;
         self.persist(cx);
         self.forget_token(cx);
+        if let Some(username) = username {
+            self.forget_cached_dek(cx, username);
+        }
         if let (Some(service), Some(token)) = (self.services.clone(), token) {
             cx.background_spawn(async move {
                 let _ = service.logout(token.as_str());
@@ -641,14 +1076,17 @@ impl AccountStore {
     }
 
     /// A password reset on the server ends every session of the account, so
-    /// whatever token this computer held opens nothing now. The sign-in
-    /// dialog runs the reset, and this is the one bit of store state it has
-    /// to change.
+    /// whatever token this computer held opens nothing now.
     pub fn forget_after_reset(&mut self, cx: &mut Context<Self>) {
+        let username = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.username.clone())
+            .filter(|name| !name.is_empty());
         self.token = None;
         self.phase = AccountPhase::SignedOut;
         self.login_error = None;
-        self.sync_password = None;
+        self.clear_dek_state();
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
@@ -660,19 +1098,26 @@ impl AccountStore {
         self.server_avatar = None;
         self.server_avatar_for = None;
         self.forget_token(cx);
+        if let Some(username) = username {
+            self.forget_cached_dek(cx, username);
+        }
         cx.notify();
     }
 
     /// 改密码 succeeded. The server ended every session of the account,
-    /// including the one this computer held, so the store goes back to
-    /// signed out. The remembered sync password is the old password and
-    /// would derive a key the server no longer matches; it goes too.
+    /// including the one this computer held, so the store signs out and asks
+    /// the user to sign in again. `sync_stale` is deprecated and gone.
     pub fn finish_password_change(&mut self, cx: &mut Context<Self>) {
+        let username = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.username.clone())
+            .filter(|name| !name.is_empty());
         self.token = None;
         self.phase = AccountPhase::SignedOut;
         self.login_error = None;
         self.notice = None;
-        self.sync_password = None;
+        self.clear_dek_state();
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
@@ -684,20 +1129,34 @@ impl AccountStore {
         self.server_avatar = None;
         self.server_avatar_for = None;
         self.forget_token(cx);
-        // The cloud copies were sealed with the old password. They cannot be
-        // opened with the new one, so record that until this computer
-        // uploads again; the sync page says so and never pretends otherwise.
-        if let Some(profile) = self.profile.as_mut() {
-            profile.sync_stale = true;
-            self.persist(cx);
+        if let Some(username) = username {
+            self.forget_cached_dek(cx, username);
         }
-        let secrets = self.secrets.clone();
-        cx.background_spawn(async move {
-            let _ = secrets.delete(&SecretRef::AccountSyncPassword);
-        })
-        .detach();
         cx.emit(AccountEvent::PasswordChanged);
         cx.notify();
+    }
+
+    fn clear_dek_state(&mut self) {
+        self.dek = None;
+        self.legacy_key = None;
+        self.server_sync_key = ServerSyncKey::Unsupported;
+        self.dek_state.clear();
+        self.sync_enabled = true;
+        self.allow_self_reset = true;
+        self.needs_rewrap = false;
+        self.migration_required = false;
+        self.data_cleared = false;
+        self.rollback_detected = false;
+        self.last_sync_error = None;
+        self.pending_recovery_code = None;
+    }
+
+    fn forget_cached_dek(&self, cx: &mut Context<Self>, username: String) {
+        let dek_cache = self.dek_cache.clone();
+        cx.background_spawn(async move {
+            let _ = dek_cache.delete(&username);
+        })
+        .detach();
     }
 
     /// 改邮箱 succeeded. The mailbox is not the token, so the session stays;
@@ -728,6 +1187,7 @@ impl AccountStore {
         self.token = None;
         self.phase = AccountPhase::SignedOut;
         self.notice = Some(notice);
+        self.clear_dek_state();
         self.pending.clear();
         self.batch.clear();
         self.uploading = false;
@@ -744,10 +1204,41 @@ impl AccountStore {
         cx.notify();
     }
 
+    fn apply_unlock(&mut self, unlock: UnlockOutcome, cx: &mut Context<Self>) {
+        match unlock {
+            UnlockOutcome::Unlocked(dek) => {
+                self.dek = Some(dek);
+                self.needs_rewrap = false;
+                self.legacy_key = None;
+            }
+            UnlockOutcome::NeedsRewrap => {
+                self.dek = None;
+                self.needs_rewrap = true;
+                self.legacy_key = None;
+                cx.emit(AccountEvent::SyncKeyNeedsRewrap);
+            }
+            UnlockOutcome::Unset => {
+                self.dek = None;
+                self.needs_rewrap = false;
+                self.legacy_key = None;
+            }
+            UnlockOutcome::Legacy(key) => {
+                self.dek = None;
+                self.needs_rewrap = false;
+                self.legacy_key = Some(key);
+            }
+            UnlockOutcome::Locked => {
+                self.dek = None;
+                self.legacy_key = None;
+            }
+        }
+    }
+
     fn apply_me(
         &mut self,
         result: Result<MeReply, AccountError>,
         token: Zeroizing<String>,
+        unlock: UnlockOutcome,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -757,13 +1248,11 @@ impl AccountStore {
                 self.notice = None;
                 self.login_error = None;
                 self.apply_reply(&me);
+                self.apply_unlock(unlock, cx);
                 self.persist(cx);
                 self.refresh_server_avatar(cx);
                 self.refresh_email_avatar(cx);
-                // One cloud sync per launch starts here, once the resume
-                // found a live session and the remembered password (if the
-                // user asked to keep it) is back in memory.
-                self.after_signed_in(cx);
+                cx.emit(AccountEvent::SignedIn);
             }
             Err(error) if error.is_unreachable() => {
                 // Offline or intranet: not an error, just no cloud today.
@@ -780,7 +1269,8 @@ impl AccountStore {
         &mut self,
         result: Result<super::service::AuthReply, AccountError>,
         phone_used: bool,
-        password: Option<Zeroizing<String>>,
+        unlock: UnlockOutcome,
+        issued_recovery: Option<Zeroizing<String>>,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -790,7 +1280,7 @@ impl AccountStore {
                 self.login_error = None;
                 self.notice = None;
                 self.apply_reply(&reply.user);
-                self.remember_password(cx, password);
+                self.apply_unlock(unlock, cx);
                 self.store_token(cx, reply.token);
                 self.persist(cx);
                 self.refresh_server_avatar(cx);
@@ -798,6 +1288,11 @@ impl AccountStore {
                 if !phone_used {
                     cx.emit(AccountEvent::PhoneNotApplied);
                 }
+                if let Some(code) = issued_recovery {
+                    self.pending_recovery_code = Some(code.clone());
+                    cx.emit(AccountEvent::RecoveryCodeIssued(code));
+                }
+                cx.emit(AccountEvent::SignedIn);
                 self.start_next(cx);
             }
             Err(error) => {
@@ -831,13 +1326,25 @@ impl AccountStore {
                 profile.settings_version = None;
                 profile.hosts_version = None;
                 profile.last_sync_at = None;
-                profile.sync_stale = false;
+                profile.sync_key_configured = false;
+                profile.sync_key_set_at = None;
+                profile.has_recovery = false;
+                profile.last_seen_settings_version = None;
+                profile.last_seen_hosts_version = None;
+                profile.recovery_failed_attempts = 0;
+                profile.recovery_locked_until = None;
             }
+            self.dek = None;
+            self.legacy_key = None;
             self.server_avatar = None;
             self.server_avatar_for = None;
             self.email_avatar = None;
             self.gravatar_for = None;
         }
+        let previously_configured = self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.sync_key_configured);
         self.profile.get_or_insert_with(AccountProfile::default);
         self.apply_profile(
             &ProfileReply {
@@ -859,58 +1366,621 @@ impl AccountStore {
         if !me.sync_salt.is_empty() {
             profile.sync_salt = me.sync_salt.clone();
         }
-    }
-
-    fn remember_password(&mut self, cx: &mut Context<Self>, password: Option<Zeroizing<String>>) {
-        self.sync_password = password;
-        let remember = self
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.remember_sync_password);
-        if remember {
-            self.write_sync_password(cx);
+        self.server_sync_key = me.sync_key.clone();
+        self.dek_state = me.dek_state.clone();
+        self.sync_enabled = me.sync_enabled;
+        self.allow_self_reset = me.allow_self_reset;
+        self.needs_rewrap = me.dek_state == "needs_rewrap";
+        match &me.sync_key {
+            ServerSyncKey::Set(sync_key) => {
+                profile.sync_key_configured = true;
+                profile.sync_key_set_at =
+                    (!sync_key.set_at.is_empty()).then(|| sync_key.set_at.clone());
+                profile.has_recovery = sync_key.recovery.is_some();
+                self.data_cleared = false;
+            }
+            ServerSyncKey::Unset => {
+                profile.sync_key_configured = false;
+                profile.sync_key_set_at = None;
+                profile.has_recovery = false;
+                self.data_cleared = previously_configured && !other_user;
+            }
+            ServerSyncKey::Unsupported => {
+                self.data_cleared = false;
+            }
         }
     }
 
-    pub fn set_sync_password(&mut self, password: Zeroizing<String>, cx: &mut Context<Self>) {
-        self.sync_password = Some(password);
-        if self
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.remember_sync_password)
-        {
-            self.write_sync_password(cx);
-        }
-        // A start-up sync waiting at the prompt continues from here.
-        if self.queued_sync.is_some() {
-            self.drive_sync(cx);
-        } else {
-            self.start_next(cx);
-        }
-        cx.notify();
-    }
-
-    pub fn has_sync_password(&self) -> bool {
-        self.sync_password.is_some()
-    }
-
-    /// Whether the sync password is remembered across restarts.
-    pub fn set_remember_sync_password(&mut self, remember: bool, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile.as_mut() else {
-            return;
+    /// Prepare the `sync_key` payload for `PUT /api/v1/me/password`.
+    /// - When `dek_version == 1`: unwraps DEK with `current_password`, re-wraps
+    ///   with `new_password` + fresh salt, and leaves `recovery` omitted so the
+    ///   server keeps `recovery_*` unchanged.
+    /// - When `dek_version == 0` or legacy server: returns `Ok(None)`.
+    pub fn prepare_change_password_sync_key(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<Option<SyncKeyUpload>, AccountError> {
+        let Some(sync_key) = self.server_sync_key.as_set() else {
+            return Ok(None);
         };
-        profile.remember_sync_password = remember;
-        if remember {
-            self.write_sync_password(cx);
-        } else {
-            let secrets = self.secrets.clone();
-            cx.background_spawn(async move {
-                let _ = secrets.delete(&SecretRef::AccountSyncPassword);
-            })
-            .detach();
+        let kek = cloud_sync::derive_key(current_password, &sync_key.salt)
+            .map_err(|error| AccountError::Server(error.to_string()))?;
+        let dek = cloud_sync::unwrap_dek(&kek, &sync_key.ciphertext)
+            .map_err(|_| AccountError::ReauthFailed)?;
+        rewrap_dek_for_password(&dek, new_password).map(Some)
+    }
+
+    /// Prepare the `sync_key` payload for `POST /api/v1/auth/password/reset`.
+    /// Returns `Ok(Some(upload))` when a local DEK is unlocked (preserving
+    /// cloud documents and leaving `recovery_*` untouched), or `Ok(None)` when
+    /// no local DEK is held (caller must guide recovery-code unlock or require
+    /// explicit `confirm_clear=true`).
+    pub fn prepare_reset_sync_key(
+        &self,
+        new_password: &str,
+    ) -> Result<Option<SyncKeyUpload>, AccountError> {
+        if !self.server_sync_key.is_set() {
+            return Ok(None);
         }
+        let Some(dek) = self.dek.as_ref() else {
+            return Ok(None);
+        };
+        rewrap_dek_for_password(dek, new_password).map(Some)
+    }
+
+    /// Locally unlock the DEK using the 24-character recovery code (e.g.
+    /// before a self-service password reset when no local DEK is cached).
+    /// Enforces the 5-attempt / 5-minute persistent local rate limit.
+    pub fn unlock_with_recovery_code(
+        &mut self,
+        recovery_code: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RecoveryUnlockError> {
+        let now = now_unix_secs();
+        let remaining = self.recovery_lock_remaining_at(now);
+        if remaining > 0 {
+            return Err(RecoveryUnlockError::RateLimited {
+                remaining_secs: remaining,
+            });
+        }
+        let normalized = cloud_sync::check_recovery_code(recovery_code)
+            .map_err(RecoveryUnlockError::InvalidCode)?;
+        let Some(recovery) = self
+            .server_sync_key
+            .as_set()
+            .and_then(|sk| sk.recovery.as_ref())
+        else {
+            return Err(RecoveryUnlockError::NoRecoveryKey);
+        };
+        let unwrapped = cloud_sync::derive_recovery_key(normalized.as_str(), &recovery.salt)
+            .and_then(|kek| cloud_sync::unwrap_dek_recovery(&kek, &recovery.ciphertext));
+        match unwrapped {
+            Ok(dek) => {
+                self.reset_recovery_failures(cx);
+                self.dek = Some(dek);
+                cx.notify();
+                Ok(())
+            }
+            Err(_) => {
+                let locked = self.record_recovery_failure(now, cx);
+                if locked > 0 {
+                    Err(RecoveryUnlockError::RateLimited {
+                        remaining_secs: locked,
+                    })
+                } else {
+                    Err(RecoveryUnlockError::UnwrapFailed)
+                }
+            }
+        }
+    }
+
+    fn record_recovery_failure(&mut self, now: i64, cx: &mut Context<Self>) -> u64 {
+        let Some(profile) = self.profile.as_mut() else {
+            return 0;
+        };
+        profile.recovery_failed_attempts = profile.recovery_failed_attempts.saturating_add(1);
+        let locked = if profile.recovery_failed_attempts >= RECOVERY_MAX_ATTEMPTS {
+            profile.recovery_failed_attempts = 0;
+            profile.recovery_locked_until = Some(now + RECOVERY_LOCK_SECS);
+            RECOVERY_LOCK_SECS as u64
+        } else {
+            0
+        };
         self.persist(cx);
         cx.notify();
+        locked
+    }
+
+    fn reset_recovery_failures(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile.as_mut()
+            && (profile.recovery_failed_attempts > 0 || profile.recovery_locked_until.is_some())
+        {
+            profile.recovery_failed_attempts = 0;
+            profile.recovery_locked_until = None;
+            self.persist(cx);
+        }
+    }
+
+    /// Create a DEK (`PUT /api/v1/me/sync-key`, `mode=create`, `expect_dek_version=0`)
+    /// for an account whose `sync_key` is currently `null`. Handles concurrent
+    /// `409 sync_key_conflict` by adopting the winner's `sync_key`.
+    pub fn create_sync_key(&mut self, login_password: Zeroizing<String>, cx: &mut Context<Self>) {
+        let (Some(service), Some(token), Some(username)) = (
+            self.services.clone(),
+            self.token.clone(),
+            self.profile.as_ref().map(|p| p.username.clone()),
+        ) else {
+            return;
+        };
+        let dek_cache = self.dek_cache.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let (dek, recovery_code, upload) =
+                        build_fresh_sync_key(login_password.as_str())?;
+                    let req = SyncKeyRequest::Create {
+                        expect_dek_version: 0,
+                        sync_key: upload,
+                    };
+                    match service.put_sync_key(token.as_str(), &req) {
+                        Ok(server_key) => {
+                            let encoded = dek.to_base64();
+                            let _ = dek_cache.set(&username, encoded.as_str());
+                            Ok((
+                                server_key,
+                                Some(dek),
+                                Some(recovery_code.formatted()),
+                                false,
+                            ))
+                        }
+                        Err(AccountError::SyncKeyConflict(winner)) => {
+                            let Some(winner_key) = *winner else {
+                                return Err(AccountError::SyncKeyConflict(Box::new(None)));
+                            };
+                            match cloud_sync::derive_key(login_password.as_str(), &winner_key.salt)
+                                .and_then(|kek| {
+                                    cloud_sync::unwrap_dek(&kek, &winner_key.ciphertext)
+                                }) {
+                                Ok(winner_dek) => {
+                                    let encoded = winner_dek.to_base64();
+                                    let _ = dek_cache.set(&username, encoded.as_str());
+                                    Ok((winner_key, Some(winner_dek), None, false))
+                                }
+                                Err(_) => {
+                                    let _ =
+                                        service.report_sync_state(token.as_str(), "needs_rewrap");
+                                    Ok((winner_key, None, None, true))
+                                }
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                match outcome {
+                    Ok((server_key, maybe_dek, issued_code, needs_rewrap)) => {
+                        store.apply_server_sync_key(server_key, maybe_dek, needs_rewrap, cx);
+                        if let Some(code) = issued_code {
+                            store.pending_recovery_code = Some(code.clone());
+                            cx.emit(AccountEvent::RecoveryCodeIssued(code));
+                        }
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::Create,
+                            result: Ok(()),
+                        });
+                    }
+                    Err(error) => {
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::Create,
+                            result: Err(error),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Rotate the recovery code (`PUT /api/v1/me/sync-key`, `mode=rotate_recovery`),
+    /// the ONLY path allowed to modify `recovery_*`. Requires `current_password`
+    /// and an unlocked DEK.
+    pub fn rotate_recovery_code(
+        &mut self,
+        current_password: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(service), Some(token), Some(dek)) =
+            (self.services.clone(), self.token.clone(), self.dek.clone())
+        else {
+            cx.emit(AccountEvent::SyncKeyOperationFinished {
+                operation: SyncKeyOp::RotateRecovery,
+                result: Err(AccountError::Unauthorized),
+            });
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let recovery_code = cloud_sync::generate_recovery_code();
+                    let recovery_salt = cloud_sync::generate_salt();
+                    let rec_kek = cloud_sync::derive_recovery_key(
+                        &recovery_code.normalized(),
+                        &recovery_salt,
+                    )
+                    .map_err(|error| AccountError::Server(error.to_string()))?;
+                    let rec_ct = cloud_sync::wrap_dek_recovery(&rec_kek, &dek)
+                        .map_err(|error| AccountError::Server(error.to_string()))?;
+                    let req = SyncKeyRequest::RotateRecovery {
+                        current_password,
+                        recovery: RecoveryKeyData {
+                            ciphertext: rec_ct,
+                            salt: recovery_salt,
+                        },
+                    };
+                    let server_key = service.put_sync_key(token.as_str(), &req)?;
+                    Ok::<_, AccountError>((server_key, recovery_code.formatted()))
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                match outcome {
+                    Ok((server_key, formatted)) => {
+                        let current_dek = store.dek.clone();
+                        store.apply_server_sync_key(server_key, current_dek, false, cx);
+                        store.pending_recovery_code = Some(formatted.clone());
+                        cx.emit(AccountEvent::RecoveryCodeIssued(formatted));
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::RotateRecovery,
+                            result: Ok(()),
+                        });
+                    }
+                    Err(error) => {
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::RotateRecovery,
+                            result: Err(error),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Recover from `NeedsRewrap` using the 24-character recovery code and the
+    /// current login password:
+    /// 1. Check local 5-attempt/5-min rate limit & recovery-code checksum.
+    /// 2. Unwrap DEK from `sync_key.recovery`.
+    /// 3. Re-wrap DEK with `current_password` (leaving `recovery` untouched).
+    /// 4. Call `PUT /me/sync-key` (`mode=rewrap, via=recovery, current_password`).
+    /// 5. Report `POST /me/sync-state {"state": ""}` and resume sync.
+    pub fn recover_with_code(
+        &mut self,
+        recovery_code: Zeroizing<String>,
+        current_password: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = now_unix_secs();
+        let remaining = self.recovery_lock_remaining_at(now);
+        if remaining > 0 {
+            cx.emit(AccountEvent::SyncKeyOperationFinished {
+                operation: SyncKeyOp::RecoverWithCode,
+                result: Err(AccountError::TooMany(format!("{remaining}s"))),
+            });
+            return;
+        }
+        let normalized = match cloud_sync::check_recovery_code(recovery_code.as_str()) {
+            Ok(code) => code,
+            Err(_) => {
+                cx.emit(AccountEvent::SyncKeyOperationFinished {
+                    operation: SyncKeyOp::RecoverWithCode,
+                    result: Err(AccountError::BadRequest("invalid recovery code".into())),
+                });
+                return;
+            }
+        };
+        let (Some(service), Some(token), Some(username), Some(recovery)) = (
+            self.services.clone(),
+            self.token.clone(),
+            self.profile.as_ref().map(|p| p.username.clone()),
+            self.server_sync_key
+                .as_set()
+                .and_then(|sk| sk.recovery.clone()),
+        ) else {
+            cx.emit(AccountEvent::SyncKeyOperationFinished {
+                operation: SyncKeyOp::RecoverWithCode,
+                result: Err(AccountError::BadRequest("no recovery key".into())),
+            });
+            return;
+        };
+        let dek_cache = self.dek_cache.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let dek =
+                        match cloud_sync::derive_recovery_key(normalized.as_str(), &recovery.salt)
+                            .and_then(|kek| {
+                                cloud_sync::unwrap_dek_recovery(&kek, &recovery.ciphertext)
+                            }) {
+                            Ok(dek) => dek,
+                            Err(_) => return Err((true, AccountError::Credentials(String::new()))),
+                        };
+                    let upload = rewrap_dek_for_password(&dek, current_password.as_str())
+                        .map_err(|e| (false, e))?;
+                    let req = SyncKeyRequest::Rewrap {
+                        expect_dek_version: 1,
+                        current_password,
+                        via: RewrapVia::Recovery,
+                        sync_key: upload,
+                    };
+                    let server_key = service
+                        .put_sync_key(token.as_str(), &req)
+                        .map_err(|e| (false, e))?;
+                    let _ = service.report_sync_state(token.as_str(), "");
+                    let encoded = dek.to_base64();
+                    let _ = dek_cache.set(&username, encoded.as_str());
+                    Ok((server_key, dek))
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                match outcome {
+                    Ok((server_key, dek)) => {
+                        store.reset_recovery_failures(cx);
+                        store.apply_server_sync_key(server_key, Some(dek), false, cx);
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::RecoverWithCode,
+                            result: Ok(()),
+                        });
+                    }
+                    Err((count_failure, error)) => {
+                        if count_failure {
+                            store.record_recovery_failure(now_unix_secs(), cx);
+                        }
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::RecoverWithCode,
+                            result: Err(error),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// One-time migration from `crypto=1` to `crypto=2` (contract §9.1 & §9.2):
+    /// 1. List and decrypt existing `crypto=1` documents using `old_sync_password`.
+    /// 2. Generate DEK + recovery code, wrap with `login_password`.
+    /// 3. `PUT /me/sync-key` `mode=create(expect_dek_version=0)` FIRST (before
+    ///    any `crypto=2` upload). On `409 sync_key_conflict`, discard local DEK
+    ///    and unwrap winner's `sync_key` with `login_password` (or enter
+    ///    `needs_rewrap` if unwrap fails).
+    /// 4. Upload `crypto=2` documents (`X-Doc-Crypto: 2`, `X-Base-Version`
+    ///    pointing to the latest v1 version).
+    /// 5. Delete residual v1 versions.
+    pub fn migrate_from_legacy(
+        &mut self,
+        old_sync_password: Zeroizing<String>,
+        login_password: Zeroizing<String>,
+        local_settings: Option<Vec<u8>>,
+        local_hosts: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(service), Some(token), Some(profile)) = (
+            self.services.clone(),
+            self.token.clone(),
+            self.profile.clone(),
+        ) else {
+            return;
+        };
+        let existing_key = self.server_sync_key.clone();
+        let existing_dek = self.dek.clone();
+        let dek_cache = self.dek_cache.clone();
+        let username = profile.username.clone();
+        let sync_salt = profile.sync_salt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    migrate_legacy_blocking(
+                        &service,
+                        token.as_str(),
+                        &username,
+                        &sync_salt,
+                        &existing_key,
+                        existing_dek,
+                        &dek_cache,
+                        old_sync_password.as_str(),
+                        login_password.as_str(),
+                        local_settings,
+                        local_hosts,
+                    )
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                match outcome {
+                    Ok(migrated) => {
+                        store.migration_required = false;
+                        store.apply_server_sync_key(
+                            migrated.server_key,
+                            migrated.dek,
+                            migrated.needs_rewrap,
+                            cx,
+                        );
+                        if let Some(profile) = store.profile.as_mut() {
+                            if let Some(v) = migrated.settings_version {
+                                profile.settings_version = Some(v);
+                                profile.last_seen_settings_version =
+                                    Some(profile.last_seen_settings_version.unwrap_or(0).max(v));
+                            }
+                            if let Some(v) = migrated.hosts_version {
+                                profile.hosts_version = Some(v);
+                                profile.last_seen_hosts_version =
+                                    Some(profile.last_seen_hosts_version.unwrap_or(0).max(v));
+                            }
+                            profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+                        }
+                        store.persist(cx);
+                        if let Some(code) = migrated.issued_recovery {
+                            store.pending_recovery_code = Some(code.clone());
+                            cx.emit(AccountEvent::RecoveryCodeIssued(code));
+                        }
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::Migrate,
+                            result: if migrated.needs_rewrap {
+                                Err(AccountError::ReauthFailed)
+                            } else {
+                                Ok(())
+                            },
+                        });
+                    }
+                    Err(error) => {
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::Migrate,
+                            result: Err(error),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Discard cloud `crypto=1` copies and rebuild with local data (`crypto=2`)
+    /// after explicit user double-confirmation (contract §5 & client §6):
+    /// 1. `DELETE /sync/documents?crypto=1` (`{"confirm": true}`).
+    /// 2. If `dek_version == 0`, first `PUT /me/sync-key` (`mode=create`).
+    /// 3. Upload local settings (if enabled) and hosts with `X-Doc-Crypto: 2`.
+    pub fn discard_and_rebuild(
+        &mut self,
+        login_password: Option<Zeroizing<String>>,
+        local_settings: Option<Vec<u8>>,
+        local_hosts: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(service), Some(token), Some(username)) = (
+            self.services.clone(),
+            self.token.clone(),
+            self.profile.as_ref().map(|p| p.username.clone()),
+        ) else {
+            return;
+        };
+        let existing_key = self.server_sync_key.clone();
+        let existing_dek = self.dek.clone();
+        let dek_cache = self.dek_cache.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    discard_and_rebuild_blocking(
+                        &service,
+                        token.as_str(),
+                        &username,
+                        &existing_key,
+                        existing_dek,
+                        &dek_cache,
+                        login_password.as_deref().map(String::as_str),
+                        local_settings,
+                        local_hosts,
+                    )
+                })
+                .await;
+            this.update(cx, |store, cx| {
+                match outcome {
+                    Ok(rebuilt) => {
+                        store.migration_required = false;
+                        store.data_cleared = false;
+                        store.rollback_detected = false;
+                        store.apply_server_sync_key(
+                            rebuilt.server_key,
+                            rebuilt.dek,
+                            rebuilt.needs_rewrap,
+                            cx,
+                        );
+                        if let Some(profile) = store.profile.as_mut() {
+                            profile.settings_version = rebuilt.settings_version;
+                            profile.hosts_version = rebuilt.hosts_version;
+                            profile.last_seen_settings_version = rebuilt.settings_version;
+                            profile.last_seen_hosts_version = rebuilt.hosts_version;
+                            profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+                        }
+                        store.persist(cx);
+                        if let Some(code) = rebuilt.issued_recovery {
+                            store.pending_recovery_code = Some(code.clone());
+                            cx.emit(AccountEvent::RecoveryCodeIssued(code));
+                        }
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::DiscardAndRebuild,
+                            result: if rebuilt.needs_rewrap {
+                                Err(AccountError::ReauthFailed)
+                            } else {
+                                Ok(())
+                            },
+                        });
+                    }
+                    Err(error) => {
+                        cx.emit(AccountEvent::SyncKeyOperationFinished {
+                            operation: SyncKeyOp::DiscardAndRebuild,
+                            result: Err(error),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// User explicitly acknowledged the server rollback warning ("云端版本比本机记录旧");
+    /// reset `last_seen_*_version` and retry sync.
+    pub fn confirm_server_rollback(
+        &mut self,
+        settings: Option<Vec<u8>>,
+        hosts: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rollback_detected = false;
+        if let Some(profile) = self.profile.as_mut() {
+            profile.last_seen_settings_version = None;
+            profile.last_seen_hosts_version = None;
+        }
+        self.persist(cx);
+        self.sync_now(settings, hosts, cx);
+    }
+
+    fn apply_server_sync_key(
+        &mut self,
+        server_key: SyncKey,
+        dek: Option<Dek>,
+        needs_rewrap: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(profile) = self.profile.as_mut() {
+            profile.sync_key_configured = true;
+            profile.sync_key_set_at =
+                (!server_key.set_at.is_empty()).then(|| server_key.set_at.clone());
+            profile.has_recovery = server_key.recovery.is_some();
+        }
+        self.server_sync_key = ServerSyncKey::Set(server_key);
+        self.dek = dek;
+        self.needs_rewrap = needs_rewrap;
+        self.dek_state = if needs_rewrap {
+            "needs_rewrap".into()
+        } else {
+            String::new()
+        };
+        if needs_rewrap {
+            cx.emit(AccountEvent::SyncKeyNeedsRewrap);
+        }
+        self.persist(cx);
     }
 
     /// Set or clear the nickname (at most 24 characters, per the account
@@ -1383,13 +2453,16 @@ impl AccountStore {
             return;
         };
         if let Some(profile) = self.profile.as_mut() {
-            if let Some(version) = decision.settings_base() {
+            if let Some(version) = decision.applied_settings_version() {
                 profile.settings_version = Some(version);
+                profile.last_seen_settings_version =
+                    Some(profile.last_seen_settings_version.unwrap_or(0).max(version));
             }
-            if let Some(version) = decision.hosts_base() {
+            if let Some(version) = decision.applied_hosts_version() {
                 profile.hosts_version = Some(version);
+                profile.last_seen_hosts_version =
+                    Some(profile.last_seen_hosts_version.unwrap_or(0).max(version));
             }
-            profile.sync_stale = false;
             profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
         }
         self.persist(cx);
@@ -1452,8 +2525,23 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Begin the queued sync when the password and session are in hand; a
-    /// start-up sync stops at the password prompt and resumes from here.
+    /// Resolve the key material allowed for sync right now.
+    /// Strictly refuses any upload when `needs_rewrap`, `!sync_enabled`,
+    /// `rollback_detected`, or DEK is locked.
+    fn sync_key_material(&self) -> Option<SyncKeyMaterial> {
+        if !self.sync_enabled || self.needs_rewrap || self.rollback_detected {
+            return None;
+        }
+        match &self.server_sync_key {
+            ServerSyncKey::Set(_) => self.dek.clone().map(SyncKeyMaterial::Dek),
+            ServerSyncKey::Unsupported => self.legacy_key.clone().map(SyncKeyMaterial::Legacy),
+            ServerSyncKey::Unset => None,
+        }
+    }
+
+    /// Begin the queued sync when the DEK (or legacy server key) and session
+    /// are in hand. Never emits `NeedsSyncPassword` or prompts for a sync
+    /// password.
     fn drive_sync(&mut self, cx: &mut Context<Self>) {
         if self.syncing || self.uploading || self.decision.is_some() {
             return;
@@ -1467,28 +2555,37 @@ impl AccountStore {
         let Some(token) = self.token.clone() else {
             return;
         };
-        let Some(password) = self.sync_password.clone() else {
-            cx.emit(AccountEvent::NeedsSyncPassword);
-            return;
-        };
-        let Some(profile) = self.profile.as_ref() else {
-            return;
-        };
-        let salt = profile.sync_salt.clone();
-        if salt.is_empty() {
-            cx.emit(AccountEvent::CloudFailed(UploadError::Other(
-                AccountError::Server(String::new()),
-            )));
+        if !self.sync_enabled || self.needs_rewrap || self.rollback_detected {
             return;
         }
+        let Some(key) = self.sync_key_material() else {
+            // Unset (`sync_key: null`) or locked (`LockedNeedsRelogin`):
+            // do not prompt for an old sync password; UI shows the matching
+            // action in the status area.
+            return;
+        };
+        let (last_seen_settings, last_seen_hosts) = self
+            .profile
+            .as_ref()
+            .map(|p| (p.last_seen_settings_version, p.last_seen_hosts_version))
+            .unwrap_or((None, None));
         self.queued_sync = None;
         self.syncing = true;
+        self.last_sync_error = None;
         self.batch.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    sync_documents(service, token, password, salt, settings, hosts)
+                    sync_documents(
+                        service,
+                        token,
+                        key,
+                        settings,
+                        hosts,
+                        last_seen_settings,
+                        last_seen_hosts,
+                    )
                 })
                 .await;
             this.update(cx, |store, cx| store.apply_sync(result, cx))
@@ -1506,13 +2603,47 @@ impl AccountStore {
             mut cloud,
             uploaded,
             failures,
+            migration_required,
+            rollback,
         } = report;
+        if let Some((kind, local_seen, server_version)) = rollback {
+            self.rollback_detected = true;
+            cx.emit(AccountEvent::ServerRollbackDetected {
+                kind,
+                local_seen,
+                server_version,
+            });
+            cx.notify();
+            return;
+        }
+        if migration_required {
+            self.migration_required = true;
+            cx.emit(AccountEvent::MigrationRequired);
+            cx.notify();
+            return;
+        }
         for (kind, reply) in &uploaded {
             self.record_outcome(UploadOutcome::Uploaded(*kind));
             if let Some(profile) = self.profile.as_mut() {
                 match kind {
-                    SyncKind::Settings => profile.settings_version = Some(reply.version),
-                    SyncKind::Hosts => profile.hosts_version = Some(reply.version),
+                    SyncKind::Settings => {
+                        profile.settings_version = Some(reply.version);
+                        profile.last_seen_settings_version = Some(
+                            profile
+                                .last_seen_settings_version
+                                .unwrap_or(0)
+                                .max(reply.version),
+                        );
+                    }
+                    SyncKind::Hosts => {
+                        profile.hosts_version = Some(reply.version);
+                        profile.last_seen_hosts_version = Some(
+                            profile
+                                .last_seen_hosts_version
+                                .unwrap_or(0)
+                                .max(reply.version),
+                        );
+                    }
                 }
                 profile.last_sync_at = Some(if reply.created_at.is_empty() {
                     chrono::Utc::now().to_rfc3339()
@@ -1535,6 +2666,24 @@ impl AccountStore {
         let hosts_readable = hosts_side
             .as_ref()
             .is_some_and(|side| side.plaintext.is_some());
+        if let Some(profile) = self.profile.as_mut() {
+            if let Some(side) = settings_side.as_ref() {
+                profile.last_seen_settings_version = Some(
+                    profile
+                        .last_seen_settings_version
+                        .unwrap_or(0)
+                        .max(side.version),
+                );
+            }
+            if let Some(side) = hosts_side.as_ref() {
+                profile.last_seen_hosts_version = Some(
+                    profile
+                        .last_seen_hosts_version
+                        .unwrap_or(0)
+                        .max(side.version),
+                );
+            }
+        }
         // A side that came back identical only needs its version recorded.
         if !settings_differ
             && let (Some(profile), Some(side)) = (self.profile.as_mut(), settings_side.as_ref())
@@ -1565,7 +2714,6 @@ impl AccountStore {
                 if let Some(side) = hosts_side.as_ref() {
                     profile.hosts_version = Some(side.version);
                 }
-                profile.sync_stale = false;
                 profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
             }
             self.persist(cx);
@@ -1591,7 +2739,7 @@ impl AccountStore {
             return;
         }
         // Nothing to ask about: both copies are the same or the cloud was
-        // empty and now has them. Re-sealed with the password in hand.
+        // empty and now has them.
         let settings_ok =
             settings_readable || uploaded.iter().any(|(kind, _)| *kind == SyncKind::Settings);
         let hosts_ok = hosts_readable || uploaded.iter().any(|(kind, _)| *kind == SyncKind::Hosts);
@@ -1599,8 +2747,10 @@ impl AccountStore {
             && settings_ok
             && hosts_ok
         {
-            profile.sync_stale = false;
             profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+        if let Some((_, first_err)) = failures.first() {
+            self.last_sync_error = Some(format!("{first_err:?}"));
         }
         for (kind, error) in failures {
             self.record_outcome(UploadOutcome::Failed { kind, error });
@@ -1619,23 +2769,13 @@ impl AccountStore {
         let Some(token) = self.token.clone() else {
             return;
         };
-        let Some(password) = self.sync_password.clone() else {
-            if !self.pending.is_empty() {
-                cx.emit(AccountEvent::NeedsSyncPassword);
-            }
+        // Strictly refuse uploads when `needs_rewrap`, disabled, rollback, or locked.
+        let Some(key) = self.sync_key_material() else {
             return;
         };
         let Some(profile) = self.profile.as_ref() else {
             return;
         };
-        let salt = profile.sync_salt.clone();
-        if salt.is_empty() {
-            self.batch.clear();
-            cx.emit(AccountEvent::CloudFailed(UploadError::Other(
-                AccountError::Server(String::new()),
-            )));
-            return;
-        }
         let Some(pending) = self.pending.pop_front() else {
             return;
         };
@@ -1649,12 +2789,20 @@ impl AccountStore {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let key = cloud_sync::derive_key(password.as_str(), &salt)
-                        .map_err(|error| AccountError::Server(error.to_string()))?;
-                    let sealed = cloud_sync::seal(&key, &plaintext)
-                        .map_err(|error| AccountError::Server(error.to_string()))?;
+                    let (crypto, sealed) = match key {
+                        SyncKeyMaterial::Dek(dek) => (
+                            2u8,
+                            cloud_sync::seal_with_dek(&dek, kind, &plaintext)
+                                .map_err(|error| AccountError::Server(error.to_string()))?,
+                        ),
+                        SyncKeyMaterial::Legacy(legacy) => (
+                            1u8,
+                            cloud_sync::seal(&legacy, &plaintext)
+                                .map_err(|error| AccountError::Server(error.to_string()))?,
+                        ),
+                    };
                     let digest = cloud_sync::sha256_hex(&sealed);
-                    service.upload_document(token.as_str(), kind, sealed, &digest, base)
+                    service.upload_document(token.as_str(), kind, sealed, &digest, base, crypto)
                 })
                 .await;
             this.update(cx, |store, cx| {
@@ -1676,8 +2824,24 @@ impl AccountStore {
             Ok(reply) => {
                 if let Some(profile) = self.profile.as_mut() {
                     match kind {
-                        SyncKind::Settings => profile.settings_version = Some(reply.version),
-                        SyncKind::Hosts => profile.hosts_version = Some(reply.version),
+                        SyncKind::Settings => {
+                            profile.settings_version = Some(reply.version);
+                            profile.last_seen_settings_version = Some(
+                                profile
+                                    .last_seen_settings_version
+                                    .unwrap_or(0)
+                                    .max(reply.version),
+                            );
+                        }
+                        SyncKind::Hosts => {
+                            profile.hosts_version = Some(reply.version);
+                            profile.last_seen_hosts_version = Some(
+                                profile
+                                    .last_seen_hosts_version
+                                    .unwrap_or(0)
+                                    .max(reply.version),
+                            );
+                        }
                     }
                     profile.last_sync_at = Some(if reply.created_at.is_empty() {
                         chrono::Utc::now().to_rfc3339()
@@ -1685,11 +2849,13 @@ impl AccountStore {
                         reply.created_at.clone()
                     });
                 }
+                self.last_sync_error = None;
                 self.persist(cx);
                 self.record_outcome(UploadOutcome::Uploaded(kind));
                 self.finish_upload(cx);
             }
             Err(error) => {
+                self.last_sync_error = Some(format!("{error:?}"));
                 // A version conflict here means another device wrote between
                 // the comparison and this upload; the next sync compares
                 // again and asks once.
@@ -1722,27 +2888,6 @@ impl AccountStore {
                 self.drive_sync(cx);
             }
             return;
-        }
-        let all_uploaded = outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, UploadOutcome::Uploaded(_)));
-        let hosts_uploaded = outcomes
-            .iter()
-            .any(|outcome| matches!(outcome, UploadOutcome::Uploaded(SyncKind::Hosts)));
-        let settings_uploaded = outcomes
-            .iter()
-            .any(|outcome| matches!(outcome, UploadOutcome::Uploaded(SyncKind::Settings)));
-        // Both documents sealed with the password in hand puts the cloud
-        // back in step with it. A sync that leaves the settings document
-        // out (软件配置 turned off) cannot clear the mark: that copy is
-        // still sealed with the old password.
-        if all_uploaded
-            && settings_uploaded
-            && hosts_uploaded
-            && let Some(profile) = self.profile.as_mut()
-        {
-            profile.sync_stale = false;
-            self.persist(cx);
         }
         cx.emit(AccountEvent::CloudUploadFinished(outcomes));
         // A sync asked for while this queue was busy runs now.
@@ -1783,48 +2928,301 @@ impl AccountStore {
         })
         .detach();
     }
+}
 
-    /// Bring the remembered cloud sync password back from the keychain so
-    /// the start-up sync does not have to ask. The account password is what
-    /// derived the key, so this is the same secret the login just proved.
-    fn after_signed_in(&mut self, cx: &mut Context<Self>) {
-        let remember = self
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.remember_sync_password);
-        if !remember || self.sync_password.is_some() {
-            cx.emit(AccountEvent::SignedIn);
-            return;
+struct MigrationOutcome {
+    server_key: SyncKey,
+    dek: Option<Dek>,
+    issued_recovery: Option<Zeroizing<String>>,
+    needs_rewrap: bool,
+    settings_version: Option<i64>,
+    hosts_version: Option<i64>,
+}
+
+/// Blocking one-time migration following the strict §9.1/§9.2 order:
+/// 1. List and decrypt `crypto=1` documents with `old_sync_password`.
+/// 2. Create DEK via `PUT /me/sync-key mode=create(expect_dek_version=0)`
+///    BEFORE any `crypto=2` upload (handling `409 sync_key_conflict` by
+///    discarding local DEK and unwrapping winner's `sync_key`).
+/// 3. Upload `crypto=2` documents (`X-Doc-Crypto: 2`, `X-Base-Version` = latest v1).
+/// 4. Delete residual v1 versions.
+#[allow(clippy::too_many_arguments)]
+fn migrate_legacy_blocking(
+    service: &SharedAccountService,
+    token: &str,
+    username: &str,
+    sync_salt: &str,
+    existing_key: &ServerSyncKey,
+    existing_dek: Option<Dek>,
+    dek_cache: &SharedDekCache,
+    old_sync_password: &str,
+    login_password: &str,
+    local_settings: Option<Vec<u8>>,
+    local_hosts: Vec<u8>,
+) -> Result<MigrationOutcome, AccountError> {
+    if sync_salt.is_empty() {
+        return Err(AccountError::BadRequest("missing sync salt".into()));
+    }
+    let legacy_key = cloud_sync::derive_key(old_sync_password, sync_salt)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+
+    let listed = service.list_documents(token)?;
+    let v1_docs: Vec<_> = listed.iter().filter(|doc| doc.crypto == 1).collect();
+
+    // Step 1: Download and decrypt the latest v1 document for each kind.
+    let mut latest_v1_settings: Option<(i64, Vec<u8>)> = None;
+    let mut latest_v1_hosts: Option<(i64, Vec<u8>)> = None;
+    for kind in [SyncKind::Settings, SyncKind::Hosts] {
+        if let Some(latest) = v1_docs
+            .iter()
+            .filter(|doc| doc.kind == kind)
+            .max_by_key(|doc| doc.version)
+        {
+            let downloaded = service.download_document(token, kind, latest.version)?;
+            let plain = cloud_sync::open_document(
+                downloaded.crypto,
+                kind,
+                None,
+                Some(&legacy_key),
+                &downloaded.bytes,
+            )
+            .map_err(|_| AccountError::Credentials("wrong legacy sync password".into()))?;
+            match kind {
+                SyncKind::Settings => latest_v1_settings = Some((latest.version, plain)),
+                SyncKind::Hosts => latest_v1_hosts = Some((latest.version, plain)),
+            }
         }
-        let secrets = self.secrets.clone();
-        cx.spawn(async move |this, cx| {
-            let password = cx
-                .background_spawn(async move { secrets.get(&SecretRef::AccountSyncPassword) })
-                .await
-                .ok()
-                .flatten();
-            this.update(cx, |store, cx| {
-                if let Some(password) = password {
-                    store.sync_password = Some(password);
-                }
-                cx.emit(AccountEvent::SignedIn);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
-    fn write_sync_password(&self, cx: &mut Context<Self>) {
-        let Some(password) = self.sync_password.clone() else {
-            return;
-        };
-        let secrets = self.secrets.clone();
-        cx.background_spawn(async move {
-            let _ = secrets.set(&SecretRef::AccountSyncPassword, password.as_str());
-        })
-        .detach();
+    // Step 2 & 3: Claim `sync_key` via `mode=create(expect_dek_version=0)` BEFORE uploading `crypto=2`.
+    let (server_key, dek, issued_recovery) = match (existing_key, existing_dek) {
+        (ServerSyncKey::Set(sk), Some(dek)) => (sk.clone(), dek, None),
+        (ServerSyncKey::Set(sk), None) => {
+            match cloud_sync::derive_key(login_password, &sk.salt)
+                .and_then(|kek| cloud_sync::unwrap_dek(&kek, &sk.ciphertext))
+            {
+                Ok(dek) => (sk.clone(), dek, None),
+                Err(_) => {
+                    let _ = service.report_sync_state(token, "needs_rewrap");
+                    return Ok(MigrationOutcome {
+                        server_key: sk.clone(),
+                        dek: None,
+                        issued_recovery: None,
+                        needs_rewrap: true,
+                        settings_version: None,
+                        hosts_version: None,
+                    });
+                }
+            }
+        }
+        _ => {
+            let (fresh_dek, recovery_code, upload) = build_fresh_sync_key(login_password)?;
+            let req = SyncKeyRequest::Create {
+                expect_dek_version: 0,
+                sync_key: upload,
+            };
+            match service.put_sync_key(token, &req) {
+                Ok(sk) => (sk, fresh_dek, Some(recovery_code.formatted())),
+                Err(AccountError::SyncKeyConflict(winner)) => {
+                    // Concurrent migration loser: discard local DEK and unwrap winner's sync_key.
+                    let Some(winner_key) = *winner else {
+                        return Err(AccountError::SyncKeyConflict(Box::new(None)));
+                    };
+                    match cloud_sync::derive_key(login_password, &winner_key.salt)
+                        .and_then(|kek| cloud_sync::unwrap_dek(&kek, &winner_key.ciphertext))
+                    {
+                        Ok(winner_dek) => (winner_key, winner_dek, None),
+                        Err(_) => {
+                            let _ = service.report_sync_state(token, "needs_rewrap");
+                            return Ok(MigrationOutcome {
+                                server_key: winner_key,
+                                dek: None,
+                                issued_recovery: None,
+                                needs_rewrap: true,
+                                settings_version: None,
+                                hosts_version: None,
+                            });
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+
+    let encoded = dek.to_base64();
+    let _ = dek_cache.set(username, encoded.as_str());
+
+    // Step 4: Upload `crypto=2` documents AFTER `sync_key` is claimed.
+    let mut settings_version = None;
+    if let Some((base_v, plain)) =
+        latest_v1_settings.or_else(|| local_settings.map(|bytes| (0, bytes)))
+    {
+        let base = (base_v > 0).then_some(base_v);
+        let sealed = cloud_sync::seal_with_dek(&dek, SyncKind::Settings, &plain)
+            .map_err(|error| AccountError::Server(error.to_string()))?;
+        let digest = cloud_sync::sha256_hex(&sealed);
+        let reply = service
+            .upload_document(token, SyncKind::Settings, sealed, &digest, base, 2)
+            .map_err(|error| match error {
+                UploadError::Other(err) => err,
+                UploadError::Conflict { .. } => AccountError::Conflict(String::new()),
+                UploadError::Quota(_) => AccountError::TooLarge(String::new()),
+            })?;
+        settings_version = Some(reply.version);
     }
+
+    let (hosts_base_v, hosts_plain) = latest_v1_hosts.unwrap_or((0, local_hosts));
+    let hosts_base = (hosts_base_v > 0).then_some(hosts_base_v);
+    let sealed_hosts = cloud_sync::seal_with_dek(&dek, SyncKind::Hosts, &hosts_plain)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    let hosts_digest = cloud_sync::sha256_hex(&sealed_hosts);
+    let hosts_reply = service
+        .upload_document(
+            token,
+            SyncKind::Hosts,
+            sealed_hosts,
+            &hosts_digest,
+            hosts_base,
+            2,
+        )
+        .map_err(|error| match error {
+            UploadError::Other(err) => err,
+            UploadError::Conflict { .. } => AccountError::Conflict(String::new()),
+            UploadError::Quota(_) => AccountError::TooLarge(String::new()),
+        })?;
+    let hosts_version = Some(hosts_reply.version);
+
+    // Step 5: Delete residual v1 versions.
+    for doc in v1_docs {
+        let _ = service.delete_document_version(token, doc.kind, doc.version);
+    }
+
+    Ok(MigrationOutcome {
+        server_key,
+        dek: Some(dek),
+        issued_recovery,
+        needs_rewrap: false,
+        settings_version,
+        hosts_version,
+    })
+}
+
+/// Blocking discard & rebuild flow (contract §5 & client §6):
+/// 1. `DELETE /sync/documents?crypto=1` (`{"confirm": true}`).
+/// 2. If `dek_version == 0`, create DEK first (`mode=create`).
+/// 3. Upload local data as `crypto=2`.
+#[allow(clippy::too_many_arguments)]
+fn discard_and_rebuild_blocking(
+    service: &SharedAccountService,
+    token: &str,
+    username: &str,
+    existing_key: &ServerSyncKey,
+    existing_dek: Option<Dek>,
+    dek_cache: &SharedDekCache,
+    login_password: Option<&str>,
+    local_settings: Option<Vec<u8>>,
+    local_hosts: Vec<u8>,
+) -> Result<MigrationOutcome, AccountError> {
+    service.clear_legacy_documents(token)?;
+
+    let (server_key, dek, issued_recovery) = match (existing_key, existing_dek) {
+        (ServerSyncKey::Set(sk), Some(dek)) => (sk.clone(), dek, None),
+        (ServerSyncKey::Set(sk), None) => {
+            let Some(password) = login_password else {
+                return Err(AccountError::ReauthFailed);
+            };
+            match cloud_sync::derive_key(password, &sk.salt)
+                .and_then(|kek| cloud_sync::unwrap_dek(&kek, &sk.ciphertext))
+            {
+                Ok(dek) => (sk.clone(), dek, None),
+                Err(_) => {
+                    let _ = service.report_sync_state(token, "needs_rewrap");
+                    return Ok(MigrationOutcome {
+                        server_key: sk.clone(),
+                        dek: None,
+                        issued_recovery: None,
+                        needs_rewrap: true,
+                        settings_version: None,
+                        hosts_version: None,
+                    });
+                }
+            }
+        }
+        _ => {
+            let Some(password) = login_password else {
+                return Err(AccountError::ReauthFailed);
+            };
+            let (fresh_dek, recovery_code, upload) = build_fresh_sync_key(password)?;
+            let req = SyncKeyRequest::Create {
+                expect_dek_version: 0,
+                sync_key: upload,
+            };
+            match service.put_sync_key(token, &req) {
+                Ok(sk) => (sk, fresh_dek, Some(recovery_code.formatted())),
+                Err(AccountError::SyncKeyConflict(winner)) => {
+                    let Some(winner_key) = *winner else {
+                        return Err(AccountError::SyncKeyConflict(Box::new(None)));
+                    };
+                    match cloud_sync::derive_key(password, &winner_key.salt)
+                        .and_then(|kek| cloud_sync::unwrap_dek(&kek, &winner_key.ciphertext))
+                    {
+                        Ok(winner_dek) => (winner_key, winner_dek, None),
+                        Err(_) => {
+                            let _ = service.report_sync_state(token, "needs_rewrap");
+                            return Ok(MigrationOutcome {
+                                server_key: winner_key,
+                                dek: None,
+                                issued_recovery: None,
+                                needs_rewrap: true,
+                                settings_version: None,
+                                hosts_version: None,
+                            });
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+
+    let encoded = dek.to_base64();
+    let _ = dek_cache.set(username, encoded.as_str());
+
+    let mut settings_version = None;
+    if let Some(settings) = local_settings {
+        let sealed = cloud_sync::seal_with_dek(&dek, SyncKind::Settings, &settings)
+            .map_err(|error| AccountError::Server(error.to_string()))?;
+        let digest = cloud_sync::sha256_hex(&sealed);
+        let reply = service
+            .upload_document(token, SyncKind::Settings, sealed, &digest, None, 2)
+            .map_err(|error| match error {
+                UploadError::Other(err) => err,
+                UploadError::Conflict { .. } => AccountError::Conflict(String::new()),
+                UploadError::Quota(_) => AccountError::TooLarge(String::new()),
+            })?;
+        settings_version = Some(reply.version);
+    }
+
+    let sealed_hosts = cloud_sync::seal_with_dek(&dek, SyncKind::Hosts, &local_hosts)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    let hosts_digest = cloud_sync::sha256_hex(&sealed_hosts);
+    let hosts_reply = service
+        .upload_document(token, SyncKind::Hosts, sealed_hosts, &hosts_digest, None, 2)
+        .map_err(|error| match error {
+            UploadError::Other(err) => err,
+            UploadError::Conflict { .. } => AccountError::Conflict(String::new()),
+            UploadError::Quota(_) => AccountError::TooLarge(String::new()),
+        })?;
+
+    Ok(MigrationOutcome {
+        server_key,
+        dek: Some(dek),
+        issued_recovery,
+        needs_rewrap: false,
+        settings_version,
+        hosts_version: Some(hosts_reply.version),
+    })
 }
 
 /// The API's picture rule, checked before anything leaves the computer:
@@ -1837,5 +3235,394 @@ fn check_avatar(picture: &[u8]) -> Result<(), String> {
     match image::guess_format(picture) {
         Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP) => Ok(()),
         _ => Err(t!("account.avatar.unsupported_format").to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloudDecision, CloudSide};
+
+    fn side(version: i64, opened: bool) -> CloudSide {
+        CloudSide {
+            version,
+            plaintext: opened.then(|| b"{}".to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_copy_that_did_not_open_is_not_recorded_as_applied() {
+        let decision = CloudDecision {
+            settings: Some(side(7, false)),
+            hosts: Some(side(9, true)),
+            local_settings: Some(b"{}".to_vec()),
+            local_hosts: b"{}".to_vec(),
+            local_empty: false,
+        };
+        assert!(decision.unreadable());
+        // The settings copy was never put on this computer, so its version
+        // must stay behind: the next sync has to offer it again instead of
+        // believing it was already taken.
+        assert_eq!(decision.applied_settings_version(), None);
+        // The hosts copy did arrive.
+        assert_eq!(decision.applied_hosts_version(), Some(9));
+        // Overwriting the cloud still replaces the version it knows of.
+        assert_eq!(decision.settings_base(), Some(7));
+        assert_eq!(decision.hosts_base(), Some(9));
+    }
+
+    #[test]
+    fn migration_claims_sync_key_before_uploading_v2_and_cleans_v1() {
+        use std::sync::{Arc, Mutex};
+
+        use super::super::cloud_sync;
+        use super::super::service::{
+            AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+            ListedDocument, MeReply, RegisterReply, ServerSyncKey, SharedAccountService, SyncKey,
+            SyncKeyRequest, SyncKeyUpload, SyncKind, UploadError,
+        };
+        use crate::secrets::InMemoryDekCache;
+
+        let legacy_salt = cloud_sync::generate_salt();
+        let legacy_key = cloud_sync::derive_key("old-sync-pw", &legacy_salt).unwrap();
+        let v1_hosts_ct = cloud_sync::seal(&legacy_key, br#"{"hosts":[]}"#).unwrap();
+
+        #[derive(Default)]
+        struct Log {
+            events: Vec<String>,
+            deleted: Vec<(SyncKind, i64)>,
+        }
+
+        struct FakeService {
+            v1_hosts_ct: Vec<u8>,
+            log: Mutex<Log>,
+        }
+
+        impl AccountService for FakeService {
+            fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
+                unimplemented!()
+            }
+            fn register(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&SyncKeyUpload>,
+            ) -> Result<RegisterReply, AccountError> {
+                unimplemented!()
+            }
+            fn request_email_code(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn request_password_code(&self, _: &str) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&SyncKeyUpload>,
+                _: bool,
+            ) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+            fn logout(&self, _: &str) -> Result<(), AccountError> {
+                Ok(())
+            }
+            fn me(&self, _: &str) -> Result<MeReply, AccountError> {
+                unimplemented!()
+            }
+            fn list_documents(&self, _: &str) -> Result<Vec<ListedDocument>, AccountError> {
+                self.log.lock().unwrap().events.push("list".into());
+                Ok(vec![ListedDocument {
+                    kind: SyncKind::Hosts,
+                    version: 3,
+                    size: self.v1_hosts_ct.len() as u64,
+                    sha256: "sha".into(),
+                    crypto: 1,
+                    created_at: "2026-11-27T09:00:00Z".into(),
+                }])
+            }
+            fn put_sync_key(&self, _: &str, req: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+                self.log.lock().unwrap().events.push("put_sync_key".into());
+                match req {
+                    SyncKeyRequest::Create {
+                        expect_dek_version: 0,
+                        sync_key,
+                    } => Ok(SyncKey {
+                        version: 1,
+                        ciphertext: sync_key.ciphertext.clone(),
+                        salt: sync_key.salt.clone(),
+                        recovery: sync_key.recovery.clone(),
+                        set_at: "2026-11-27T10:00:00Z".into(),
+                    }),
+                    _ => panic!("expected create with expect_dek_version=0"),
+                }
+            }
+            fn upload_document(
+                &self,
+                _: &str,
+                kind: SyncKind,
+                _: Vec<u8>,
+                _: &str,
+                base_version: Option<i64>,
+                crypto: u8,
+            ) -> Result<DocumentReply, UploadError> {
+                assert_eq!(crypto, 2, "migration must only upload crypto=2");
+                assert_eq!(
+                    base_version,
+                    Some(3),
+                    "base version must point to latest v1"
+                );
+                self.log
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("upload:{}:c{crypto}", kind.as_str()));
+                Ok(DocumentReply {
+                    version: 4,
+                    size: 10,
+                    sha256: "s2".into(),
+                    created_at: "2026-11-27T10:01:00Z".into(),
+                    crypto: Some(2),
+                })
+            }
+            fn download_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<DownloadedDocument, AccountError> {
+                self.log.lock().unwrap().events.push("download_v1".into());
+                Ok(DownloadedDocument {
+                    bytes: self.v1_hosts_ct.clone(),
+                    crypto: 1,
+                })
+            }
+            fn delete_document_version(
+                &self,
+                _: &str,
+                kind: SyncKind,
+                version: i64,
+            ) -> Result<(), AccountError> {
+                let mut log = self.log.lock().unwrap();
+                log.events
+                    .push(format!("delete:{}:v{version}", kind.as_str()));
+                log.deleted.push((kind, version));
+                Ok(())
+            }
+        }
+
+        let fake = Arc::new(FakeService {
+            v1_hosts_ct,
+            log: Mutex::new(Log::default()),
+        });
+        let service: SharedAccountService = fake.clone();
+        let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+
+        let outcome = super::migrate_legacy_blocking(
+            &service,
+            "tok",
+            "alice",
+            &legacy_salt,
+            &ServerSyncKey::Unset,
+            None,
+            &cache,
+            "old-sync-pw",
+            "LoginPass123!",
+            None,
+            br#"{"hosts":[]}"#.to_vec(),
+        )
+        .unwrap();
+
+        assert!(!outcome.needs_rewrap);
+        assert!(outcome.dek.is_some());
+        assert!(outcome.issued_recovery.is_some());
+        assert_eq!(outcome.hosts_version, Some(4));
+
+        let log = fake.log.lock().unwrap();
+        assert_eq!(
+            log.events,
+            vec![
+                "list",
+                "download_v1",
+                "put_sync_key",
+                "upload:hosts:c2",
+                "delete:hosts:v3"
+            ]
+        );
+        assert_eq!(log.deleted, vec![(SyncKind::Hosts, 3)]);
+    }
+
+    #[test]
+    fn concurrent_migration_loser_adopts_winner_dek_and_uploads_v2() {
+        use std::sync::{Arc, Mutex};
+
+        use super::super::cloud_sync::{self, Dek};
+        use super::super::service::{
+            AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+            ListedDocument, MeReply, RecoveryKeyData, RegisterReply, ServerSyncKey,
+            SharedAccountService, SyncKey, SyncKeyRequest, SyncKeyUpload, SyncKind, UploadError,
+        };
+        use crate::secrets::InMemoryDekCache;
+
+        let legacy_salt = cloud_sync::generate_salt();
+        let legacy_key = cloud_sync::derive_key("old-sync-pw", &legacy_salt).unwrap();
+        let v1_hosts_ct = cloud_sync::seal(&legacy_key, br#"{"hosts":[]}"#).unwrap();
+
+        // Winner device already created a DEK with the same login password.
+        let winner_dek = Dek::generate();
+        let winner_salt = cloud_sync::generate_salt();
+        let winner_kek = cloud_sync::derive_key("LoginPass123!", &winner_salt).unwrap();
+        let winner_ct = cloud_sync::wrap_dek(&winner_kek, &winner_dek).unwrap();
+        let winner_sync_key = SyncKey {
+            version: 1,
+            ciphertext: winner_ct,
+            salt: winner_salt,
+            recovery: Some(RecoveryKeyData {
+                ciphertext: "r-ct".into(),
+                salt: "r-salt".into(),
+            }),
+            set_at: "2026-11-27T10:00:00Z".into(),
+        };
+
+        struct ConflictService {
+            v1_hosts_ct: Vec<u8>,
+            winner_sync_key: SyncKey,
+            uploaded_body: Mutex<Option<Vec<u8>>>,
+        }
+
+        impl AccountService for ConflictService {
+            fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
+                unimplemented!()
+            }
+            fn register(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&SyncKeyUpload>,
+            ) -> Result<RegisterReply, AccountError> {
+                unimplemented!()
+            }
+            fn request_email_code(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn request_password_code(&self, _: &str) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&SyncKeyUpload>,
+                _: bool,
+            ) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+            fn logout(&self, _: &str) -> Result<(), AccountError> {
+                Ok(())
+            }
+            fn me(&self, _: &str) -> Result<MeReply, AccountError> {
+                unimplemented!()
+            }
+            fn list_documents(&self, _: &str) -> Result<Vec<ListedDocument>, AccountError> {
+                Ok(vec![ListedDocument {
+                    kind: SyncKind::Hosts,
+                    version: 1,
+                    size: self.v1_hosts_ct.len() as u64,
+                    sha256: "s1".into(),
+                    crypto: 1,
+                    created_at: "2026-11-27T09:00:00Z".into(),
+                }])
+            }
+            fn put_sync_key(&self, _: &str, _: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+                Err(AccountError::SyncKeyConflict(Box::new(Some(
+                    self.winner_sync_key.clone(),
+                ))))
+            }
+            fn upload_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                body: Vec<u8>,
+                _: &str,
+                _: Option<i64>,
+                crypto: u8,
+            ) -> Result<DocumentReply, UploadError> {
+                assert_eq!(crypto, 2);
+                *self.uploaded_body.lock().unwrap() = Some(body);
+                Ok(DocumentReply {
+                    version: 2,
+                    size: 10,
+                    sha256: "s2".into(),
+                    created_at: "2026-11-27T10:01:00Z".into(),
+                    crypto: Some(2),
+                })
+            }
+            fn download_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<DownloadedDocument, AccountError> {
+                Ok(DownloadedDocument {
+                    bytes: self.v1_hosts_ct.clone(),
+                    crypto: 1,
+                })
+            }
+            fn delete_document_version(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<(), AccountError> {
+                Ok(())
+            }
+        }
+
+        let fake = Arc::new(ConflictService {
+            v1_hosts_ct,
+            winner_sync_key,
+            uploaded_body: Mutex::new(None),
+        });
+        let service: SharedAccountService = fake.clone();
+        let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+
+        let outcome = super::migrate_legacy_blocking(
+            &service,
+            "tok",
+            "alice",
+            &legacy_salt,
+            &ServerSyncKey::Unset,
+            None,
+            &cache,
+            "old-sync-pw",
+            "LoginPass123!",
+            None,
+            br#"{"hosts":[]}"#.to_vec(),
+        )
+        .unwrap();
+
+        assert!(!outcome.needs_rewrap);
+        // Loser must discard its local DEK and adopt the winner's DEK.
+        assert!(outcome.dek.as_ref().unwrap() == &winner_dek);
+        assert!(outcome.issued_recovery.is_none());
+        let uploaded = fake.uploaded_body.lock().unwrap().clone().unwrap();
+        let decrypted = cloud_sync::open_with_dek(&winner_dek, SyncKind::Hosts, &uploaded).unwrap();
+        assert_eq!(decrypted, br#"{"hosts":[]}"#);
     }
 }

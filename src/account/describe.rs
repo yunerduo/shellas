@@ -4,11 +4,13 @@
 
 use gpui_kit::SharedString;
 
+use super::cloud_sync::RecoveryCodeProblem;
 use super::model::{
     AccountNotice, AutoSync, CodeProblem, EmailProblem, PasswordProblem, PhoneProblem,
     UsernameProblem,
 };
 use super::service::{AccountError, UploadError};
+use super::store::RecoveryUnlockError;
 use crate::i18n::t;
 
 /// 每次询问 / 本机为主 / 合并差异, as the dropdown lists them.
@@ -107,6 +109,17 @@ pub fn account_error(error: &AccountError) -> SharedString {
         AccountError::EmailUnavailable => t!("account.code.service_unavailable"),
         AccountError::EmailSendFailed => t!("account.code.send_failed"),
         AccountError::NotSupported => t!("account.error.not_supported"),
+        AccountError::RecoveryRequired => t!("account.error.recovery_required"),
+        AccountError::SyncKeyRequired => t!("account.error.sync_key_required"),
+        AccountError::ReauthFailed => t!("account.error.reauth_failed"),
+        AccountError::RecoveryImmutable => t!("account.error.recovery_immutable"),
+        AccountError::SyncKeyNotApplicable => t!("account.error.sync_key_not_applicable"),
+        AccountError::ClearConfirmationRequired => t!("account.error.clear_confirmation_required"),
+        AccountError::SyncKeyConflict(_) => t!("account.error.sync_key_conflict"),
+        AccountError::CryptoUpgradeRequired => t!("account.error.crypto_upgrade_required"),
+        AccountError::SyncKeyRateLimited => t!("account.error.sync_key_rate_limited"),
+        AccountError::SyncStateRateLimited => t!("account.error.sync_state_rate_limited"),
+        AccountError::MissingCryptoHeader => t!("account.error.missing_crypto_header"),
     }
 }
 
@@ -208,4 +221,27 @@ pub fn code_problem(problem: CodeProblem) -> SharedString {
 
 pub fn phone_problem(_problem: PhoneProblem) -> SharedString {
     t!("account.form.phone.invalid")
+}
+
+pub fn recovery_code_problem(problem: RecoveryCodeProblem) -> SharedString {
+    match problem {
+        RecoveryCodeProblem::Empty => t!("account.recovery.problem.empty"),
+        RecoveryCodeProblem::WrongLength => t!("account.recovery.problem.wrong_length"),
+        RecoveryCodeProblem::InvalidCharacter => t!("account.recovery.problem.invalid_char"),
+        RecoveryCodeProblem::BadChecksum => t!("account.recovery.problem.bad_checksum"),
+    }
+}
+
+pub fn recovery_unlock_error(error: RecoveryUnlockError) -> SharedString {
+    match error {
+        RecoveryUnlockError::InvalidCode(problem) => recovery_code_problem(problem),
+        RecoveryUnlockError::RateLimited { remaining_secs } => {
+            t!(
+                "account.recovery.error.rate_limited",
+                seconds = remaining_secs
+            )
+        }
+        RecoveryUnlockError::NoRecoveryKey => t!("account.recovery.error.no_recovery_key"),
+        RecoveryUnlockError::UnwrapFailed => t!("account.recovery.error.unwrap_failed"),
+    }
 }

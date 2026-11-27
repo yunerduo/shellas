@@ -3,10 +3,15 @@
 //! ShellAs 的秘密只存在这里。读写接口和不碰钥匙串的实现在主机核心的 `secrets`，
 //! 这里是系统钥匙串本身。
 
+mod dek_cache;
 mod keychain;
 
 use std::sync::Arc;
 
+pub use dek_cache::{
+    DekCache, InMemoryDekCache, KeychainDekCache, NoDekCache, SharedDekCache, dek_account_key,
+    system_dek_cache,
+};
 pub use keychain::KeychainSecretStore;
 pub use shellrs_hosts::secrets::*;
 

@@ -327,6 +327,18 @@ gpui_kit::actions!(
         ChangeAccountPassword,
         /// Open 修改邮箱, which needs a code sent to the new address.
         ChangeAccountEmail,
+        /// Open 生成云同步密钥对话框 (dek_version == 0 / DataCleared).
+        CreateSyncKey,
+        /// Open 轮换恢复码对话框 (requires current login password).
+        RotateRecoveryCode,
+        /// Open 用恢复码恢复同步密钥对话框.
+        RecoverWithCode,
+        /// Open 一次性迁移旧版云同步对话框.
+        MigrateCloudSync,
+        /// Open 丢弃云端旧配置并重建对话框 (with checkbox + second confirmation).
+        DiscardAndRebuildCloudSync,
+        /// Open 服务端版本回退确认对话框.
+        ConfirmCloudRollback,
     ]
 );
 
@@ -339,13 +351,6 @@ pub struct CopyBridgePath(pub BridgeClient);
 #[derive(Action, Clone, PartialEq, Eq)]
 #[action(namespace = shellrs, no_json)]
 pub struct SetCloudSync {
-    pub enabled: bool,
-}
-
-/// Keep the account's cloud sync password in the system keychain.
-#[derive(Action, Clone, PartialEq, Eq)]
-#[action(namespace = shellrs, no_json)]
-pub struct SetRememberSyncPassword {
     pub enabled: bool,
 }
 

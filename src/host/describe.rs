@@ -287,13 +287,9 @@ fn secret_failure(secret: &SecretRef, writing: bool) -> fn(&str) -> SharedString
         (SecretRef::Temporary { .. }, _) => {
             |error| t!("host.store.secret.temporary", error = error)
         }
-        (
-            SecretRef::SyncKeyring
-            | SecretRef::SyncLogin
-            | SecretRef::AccountToken
-            | SecretRef::AccountSyncPassword,
-            _,
-        ) => |error| t!("host.store.secret.sync_keyring", error = error),
+        (SecretRef::SyncKeyring | SecretRef::SyncLogin | SecretRef::AccountToken, _) => {
+            |error| t!("host.store.secret.sync_keyring", error = error)
+        }
     }
 }
 

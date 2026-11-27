@@ -15,17 +15,39 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
+use super::service::SyncKind;
 use crate::host::HostStore;
 use crate::settings::{AppSettings, ConfigSection};
 
-/// Bound into every sealed document, so a ciphertext of another format or
+/// Bound into every v1 sealed document, so a ciphertext of another format or
 /// version cannot be passed off as one of these.
 const AAD: &[u8] = b"shellas-sync-v1";
 
+/// AAD for wrapping/unwrapping the DEK with the login-password KEK.
+const DEK_AAD: &[u8] = b"shellas-dek-v2";
+
+/// AAD for wrapping/unwrapping the DEK with the recovery-code KEK.
+const RECOVERY_AAD: &[u8] = b"shellas-recovery-v2";
+
 /// AES-GCM's nonce length.
 const NONCE_LEN: usize = 12;
+
+/// AES-GCM authentication tag length.
+const TAG_LEN: usize = 16;
+
+/// DEK byte length (256-bit AES key).
+const DEK_LEN: usize = 32;
+
+/// Crockford base32 alphabet (32 symbols; excludes I, L, O, U).
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Total characters in a recovery code: 23 random payload chars (~115 bit) +
+/// 1 CRC-8 check character.
+pub const RECOVERY_CODE_LEN: usize = 24;
+const RECOVERY_PAYLOAD_LEN: usize = 23;
 
 /// Argon2id's cost, matching the server's documentation: 64 MiB, three
 /// passes.
@@ -38,27 +60,120 @@ const PARALLELISM: u32 = 1;
 const HOSTS_FORMAT: &str = "shellas-cloud-hosts";
 const HOSTS_VERSION: i64 = 1;
 
-/// What sealing or opening a document failed with.
+/// Per-account 256-bit Data Encryption Key. Zeroized on drop.
+/// Deliberately does NOT implement `Debug` or `Display` so it can never be
+/// formatted into logs or error messages.
+#[derive(Clone)]
+pub struct Dek(Zeroizing<[u8; DEK_LEN]>);
+
+impl Dek {
+    /// Generate a fresh 256-bit random DEK.
+    pub fn generate() -> Self {
+        Self(Zeroizing::new(rand::random()))
+    }
+
+    /// Construct a DEK from raw 32 bytes.
+    pub fn from_bytes(bytes: [u8; DEK_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Access the raw 32-byte key material.
+    pub fn as_bytes(&self) -> &[u8; DEK_LEN] {
+        &self.0
+    }
+
+    /// Encode as base64url (no padding) for storage in the OS keychain DEK cache.
+    pub fn to_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(URL_SAFE_NO_PAD.encode(*self.0))
+    }
+
+    /// Decode a base64url-encoded DEK read back from the DEK cache.
+    pub fn from_base64(encoded: &str) -> Result<Self, CryptoError> {
+        let bytes = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(encoded.trim())
+                .map_err(|_| CryptoError::BadCiphertext)?,
+        );
+        let raw: [u8; DEK_LEN] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::BadCiphertext)?;
+        Ok(Self::from_bytes(raw))
+    }
+}
+
+impl PartialEq for Dek {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&*other.0))
+    }
+}
+
+impl Eq for Dek {}
+
+/// One-time 24-character Crockford base32 recovery code. Zeroized on drop.
+/// Deliberately does NOT implement `Debug` or `Display`.
+#[derive(Clone)]
+pub struct RecoveryCode(Zeroizing<String>);
+
+impl RecoveryCode {
+    /// Normalized 24-character uppercase string (without hyphens).
+    pub fn normalized(&self) -> Zeroizing<String> {
+        self.0.clone()
+    }
+
+    /// Formatted for human display: 6 groups of 4 chars (`XXXX-XXXX-...`).
+    pub fn formatted(&self) -> Zeroizing<String> {
+        Zeroizing::new(format_recovery_code(&self.0))
+    }
+}
+
+/// Why a user-entered recovery code is invalid before decryption is even tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCodeProblem {
+    Empty,
+    WrongLength,
+    InvalidCharacter,
+    BadChecksum,
+}
+
+/// What sealing or opening a document or DEK failed with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CryptoError {
     BadSalt,
+    BadCiphertext,
     Key(argon2::Error),
     Cipher(String),
     TooShort,
+    MissingKey,
+    UnsupportedCrypto(u8),
 }
 
 impl std::fmt::Display for CryptoError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadSalt => formatter.write_str("bad sync salt"),
+            Self::BadCiphertext => formatter.write_str("invalid ciphertext encoding"),
             Self::Key(error) => write!(formatter, "key derivation failed: {error}"),
             Self::Cipher(error) => write!(formatter, "cipher failed: {error}"),
             Self::TooShort => formatter.write_str("sealed document is too short"),
+            Self::MissingKey => formatter.write_str("missing decryption key"),
+            Self::UnsupportedCrypto(crypto) => {
+                write!(formatter, "unsupported document crypto version: {crypto}")
+            }
         }
     }
 }
 
-/// Derive the AES key from the sync password and the account's salt.
+/// Generate a fresh 16-byte random salt encoded as base64url without padding.
+pub fn generate_salt() -> String {
+    let salt: [u8; 16] = rand::random();
+    URL_SAFE_NO_PAD.encode(salt)
+}
+
+/// Derive a 32-byte AES key from a password (or normalized recovery code) and
+/// base64url salt using Argon2id (64 MiB, 3 passes, parallelism 1).
+/// Used for KEK derivation and for reading legacy `crypto=1` documents during
+/// the migration window.
 pub fn derive_key(password: &str, sync_salt: &str) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let salt = URL_SAFE_NO_PAD
         .decode(sync_salt.trim())
@@ -76,8 +191,7 @@ pub fn derive_key(password: &str, sync_salt: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(key)
 }
 
-/// `nonce || ciphertext`, as the document is uploaded.
-pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+fn encrypt_raw(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|error| CryptoError::Cipher(error.to_string()))?;
     let nonce_bytes: [u8; NONCE_LEN] = rand::random();
@@ -87,7 +201,7 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
             nonce,
             Payload {
                 msg: plaintext,
-                aad: AAD,
+                aad,
             },
         )
         .map_err(|error| CryptoError::Cipher(error.to_string()))?;
@@ -97,10 +211,8 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     Ok(out)
 }
 
-/// Open what [`seal`] wrote. A wrong password fails here rather than
-/// producing garbage.
-pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    if sealed.len() <= NONCE_LEN {
+fn decrypt_raw(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if sealed.len() < NONCE_LEN + TAG_LEN {
         return Err(CryptoError::TooShort);
     }
     let cipher =
@@ -112,10 +224,196 @@ pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
             nonce,
             Payload {
                 msg: ciphertext,
-                aad: AAD,
+                aad,
             },
         )
         .map_err(|error| CryptoError::Cipher(error.to_string()))
+}
+
+/// Wrap `dek` with the login-password-derived `kek` (`AAD = b"shellas-dek-v2"`).
+/// Format: base64url(no-pad) of `[12B nonce][32B ct + 16B tag]`.
+pub fn wrap_dek(kek: &[u8; 32], dek: &Dek) -> Result<String, CryptoError> {
+    let raw = encrypt_raw(kek, DEK_AAD, dek.as_bytes())?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
+/// Unwrap a DEK wrapped with [`wrap_dek`].
+pub fn unwrap_dek(kek: &[u8; 32], ciphertext_b64: &str) -> Result<Dek, CryptoError> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(ciphertext_b64.trim())
+        .map_err(|_| CryptoError::BadCiphertext)?;
+    let plain = Zeroizing::new(decrypt_raw(kek, DEK_AAD, &raw)?);
+    let dek_bytes: [u8; DEK_LEN] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::BadCiphertext)?;
+    Ok(Dek::from_bytes(dek_bytes))
+}
+
+/// Wrap `dek` with the recovery-code-derived `recovery_kek`
+/// (`AAD = b"shellas-recovery-v2"`).
+pub fn wrap_dek_recovery(recovery_kek: &[u8; 32], dek: &Dek) -> Result<String, CryptoError> {
+    let raw = encrypt_raw(recovery_kek, RECOVERY_AAD, dek.as_bytes())?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
+/// Unwrap a DEK wrapped with [`wrap_dek_recovery`].
+pub fn unwrap_dek_recovery(
+    recovery_kek: &[u8; 32],
+    ciphertext_b64: &str,
+) -> Result<Dek, CryptoError> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(ciphertext_b64.trim())
+        .map_err(|_| CryptoError::BadCiphertext)?;
+    let plain = Zeroizing::new(decrypt_raw(recovery_kek, RECOVERY_AAD, &raw)?);
+    let dek_bytes: [u8; DEK_LEN] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::BadCiphertext)?;
+    Ok(Dek::from_bytes(dek_bytes))
+}
+
+fn doc_v2_aad(kind: SyncKind) -> String {
+    format!("shellas-doc-v2:{}", kind.as_str())
+}
+
+/// Seal a `crypto=2` document with the account's DEK
+/// (`AAD = b"shellas-doc-v2:<kind>"`). No version prefix byte.
+pub fn seal_with_dek(dek: &Dek, kind: SyncKind, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let aad = doc_v2_aad(kind);
+    encrypt_raw(dek.as_bytes(), aad.as_bytes(), plaintext)
+}
+
+/// Open a `crypto=2` document sealed with [`seal_with_dek`].
+pub fn open_with_dek(dek: &Dek, kind: SyncKind, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let aad = doc_v2_aad(kind);
+    decrypt_raw(dek.as_bytes(), aad.as_bytes(), sealed)
+}
+
+/// Strictly dispatch document decryption by its explicit `crypto` tag (`1` or
+/// `2`). Never sniffs the first byte of `sealed`.
+pub fn open_document(
+    crypto: u8,
+    kind: SyncKind,
+    dek: Option<&Dek>,
+    legacy_key: Option<&[u8; 32]>,
+    sealed: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    match crypto {
+        1 => {
+            let key = legacy_key.ok_or(CryptoError::MissingKey)?;
+            open(key, sealed)
+        }
+        2 => {
+            let dek = dek.ok_or(CryptoError::MissingKey)?;
+            open_with_dek(dek, kind, sealed)
+        }
+        other => Err(CryptoError::UnsupportedCrypto(other)),
+    }
+}
+
+/// CRC-8 (polynomial 0x07) truncated to 5 bits for the 24th Crockford check
+/// character.
+fn crc8_check_char(payload: &[u8]) -> char {
+    let mut crc: u8 = 0;
+    for &byte in payload {
+        crc ^= byte;
+        for _ in 0..8 {
+            if crc & 0x80 != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    CROCKFORD[(crc & 0x1F) as usize] as char
+}
+
+/// Generate a fresh 24-character Crockford base32 recovery code (23 random
+/// chars ≈ 115 bits + 1 CRC-8 check char).
+pub fn generate_recovery_code() -> RecoveryCode {
+    let mut code = String::with_capacity(RECOVERY_CODE_LEN);
+    let random_bytes: [u8; RECOVERY_PAYLOAD_LEN] = rand::random();
+    for byte in random_bytes {
+        code.push(CROCKFORD[(byte & 0x1F) as usize] as char);
+    }
+    let check = crc8_check_char(code.as_bytes());
+    code.push(check);
+    RecoveryCode(Zeroizing::new(code))
+}
+
+/// Normalize a user-entered recovery code: uppercase, strip whitespace and
+/// hyphens, map `O -> 0`, `I -> 1`, `L -> 1`.
+pub fn normalize_recovery_code(input: &str) -> Zeroizing<String> {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() || ch == '-' {
+            continue;
+        }
+        let upper = ch.to_ascii_uppercase();
+        let mapped = match upper {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    Zeroizing::new(out)
+}
+
+/// Format a normalized 24-character recovery code into 6 groups of 4 separated
+/// by hyphens (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+pub fn format_recovery_code(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len() + 5);
+    for (index, ch) in normalized.chars().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            out.push('-');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Validate a user-entered recovery code (normalization + Crockford alphabet +
+/// 24-char length + CRC-8 check character). Returns the normalized 24-char
+/// string on success.
+pub fn check_recovery_code(input: &str) -> Result<Zeroizing<String>, RecoveryCodeProblem> {
+    let normalized = normalize_recovery_code(input);
+    if normalized.is_empty() {
+        return Err(RecoveryCodeProblem::Empty);
+    }
+    if normalized.len() != RECOVERY_CODE_LEN {
+        return Err(RecoveryCodeProblem::WrongLength);
+    }
+    if !normalized.as_bytes().iter().all(|b| CROCKFORD.contains(b)) {
+        return Err(RecoveryCodeProblem::InvalidCharacter);
+    }
+    let (payload, check) = normalized.as_bytes().split_at(RECOVERY_PAYLOAD_LEN);
+    let expected = crc8_check_char(payload) as u8;
+    if check[0] != expected {
+        return Err(RecoveryCodeProblem::BadChecksum);
+    }
+    Ok(normalized)
+}
+
+/// Derive the recovery KEK from a validated/normalized recovery code and
+/// `recovery_salt` using Argon2id (64 MiB, 3 passes).
+pub fn derive_recovery_key(
+    normalized_code: &str,
+    recovery_salt: &str,
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    derive_key(normalized_code, recovery_salt)
+}
+
+/// `nonce || ciphertext`, as a v1 (`crypto=1`) document is uploaded.
+pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    encrypt_raw(key, AAD, plaintext)
+}
+
+/// Open what [`seal`] wrote (`crypto=1`). A wrong password fails here rather
+/// than producing garbage.
+pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    decrypt_raw(key, AAD, sealed)
 }
 
 /// The `X-Snapshot-Sha256` header the upload needs.
@@ -1224,5 +1522,199 @@ mod tests {
         // its child 华东 is used by one.
         assert_eq!(archive.groups.len(), 1);
         assert_eq!(archive.groups[0].name, "测试");
+    }
+
+    #[test]
+    fn dek_wrap_and_unwrap_round_trips_and_rejects_aad_mismatch() {
+        let dek = super::Dek::generate();
+        let kek: [u8; 32] = rand::random();
+        let wrapped = super::wrap_dek(&kek, &dek).unwrap();
+
+        // Correct AAD unwraps to the exact same DEK.
+        let unwrapped = super::unwrap_dek(&kek, &wrapped).unwrap();
+        assert!(unwrapped == dek);
+
+        // Unwrapping a login-wrapped DEK with the recovery AAD must fail.
+        assert!(super::unwrap_dek_recovery(&kek, &wrapped).is_err());
+
+        // Vice versa: wrapping with recovery AAD and unwrapping with login AAD must fail.
+        let rec_wrapped = super::wrap_dek_recovery(&kek, &dek).unwrap();
+        assert!(super::unwrap_dek(&kek, &rec_wrapped).is_err());
+        assert!(super::unwrap_dek_recovery(&kek, &rec_wrapped).unwrap() == dek);
+    }
+
+    #[test]
+    fn recovery_wrap_and_login_wrap_yield_the_same_dek() {
+        let dek = super::Dek::generate();
+        let login_salt = super::generate_salt();
+        let recovery_salt = super::generate_salt();
+        let recovery_code = super::generate_recovery_code();
+        let formatted = recovery_code.formatted();
+
+        let login_kek = super::derive_key("CorrectHorse99!", &login_salt).unwrap();
+        let normalized = super::check_recovery_code(&formatted).unwrap();
+        let recovery_kek = super::derive_recovery_key(&normalized, &recovery_salt).unwrap();
+
+        let dek_ct = super::wrap_dek(&login_kek, &dek).unwrap();
+        let rec_ct = super::wrap_dek_recovery(&recovery_kek, &dek).unwrap();
+
+        let from_login = super::unwrap_dek(&login_kek, &dek_ct).unwrap();
+        let from_recovery = super::unwrap_dek_recovery(&recovery_kek, &rec_ct).unwrap();
+        assert!(from_login == dek);
+        assert!(from_recovery == dek);
+        assert!(from_login == from_recovery);
+    }
+
+    #[test]
+    fn doc_v2_aad_binds_kind_and_never_sniffs_first_byte() {
+        use aes_gcm::aead::{Aead as _, Payload};
+        use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
+
+        let dek = super::Dek::generate();
+        let legacy_key: [u8; 32] = rand::random();
+        let plaintext = b"{\"hosts\":[]}";
+
+        // Seal with DEK for Hosts: opening as Settings must fail (AAD mismatch).
+        let sealed_hosts = super::seal_with_dek(&dek, super::SyncKind::Hosts, plaintext).unwrap();
+        assert_eq!(
+            super::open_with_dek(&dek, super::SyncKind::Hosts, &sealed_hosts).unwrap(),
+            plaintext
+        );
+        assert!(super::open_with_dek(&dek, super::SyncKind::Settings, &sealed_hosts).is_err());
+
+        // Construct a v1 ciphertext whose first byte is intentionally `2`,
+        // and a v2 ciphertext whose first byte is intentionally `1`, to prove
+        // `open_document` dispatches strictly by the explicit `crypto` tag and
+        // never sniffs the first byte.
+        let cipher_v1 = Aes256Gcm::new_from_slice(&legacy_key).unwrap();
+        let mut nonce_starts_with_2 = [0u8; 12];
+        nonce_starts_with_2[0] = 2;
+        let mut v1_with_leading_2 = nonce_starts_with_2.to_vec();
+        v1_with_leading_2.extend_from_slice(
+            &cipher_v1
+                .encrypt(
+                    Nonce::from_slice(&nonce_starts_with_2),
+                    Payload {
+                        msg: plaintext,
+                        aad: super::AAD,
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(v1_with_leading_2[0], 2);
+        assert_eq!(
+            super::open_document(
+                1,
+                super::SyncKind::Hosts,
+                Some(&dek),
+                Some(&legacy_key),
+                &v1_with_leading_2,
+            )
+            .unwrap(),
+            plaintext
+        );
+        assert!(
+            super::open_document(
+                2,
+                super::SyncKind::Hosts,
+                Some(&dek),
+                Some(&legacy_key),
+                &v1_with_leading_2,
+            )
+            .is_err()
+        );
+
+        let cipher_v2 = Aes256Gcm::new_from_slice(dek.as_bytes()).unwrap();
+        let mut nonce_starts_with_1 = [0u8; 12];
+        nonce_starts_with_1[0] = 1;
+        let mut v2_with_leading_1 = nonce_starts_with_1.to_vec();
+        v2_with_leading_1.extend_from_slice(
+            &cipher_v2
+                .encrypt(
+                    Nonce::from_slice(&nonce_starts_with_1),
+                    Payload {
+                        msg: plaintext,
+                        aad: b"shellas-doc-v2:hosts",
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(v2_with_leading_1[0], 1);
+        assert_eq!(
+            super::open_document(
+                2,
+                super::SyncKind::Hosts,
+                Some(&dek),
+                Some(&legacy_key),
+                &v2_with_leading_1,
+            )
+            .unwrap(),
+            plaintext
+        );
+        assert!(
+            super::open_document(
+                1,
+                super::SyncKind::Hosts,
+                Some(&dek),
+                Some(&legacy_key),
+                &v2_with_leading_1,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::open_document(
+                3,
+                super::SyncKind::Hosts,
+                Some(&dek),
+                Some(&legacy_key),
+                &v2_with_leading_1,
+            ),
+            Err(super::CryptoError::UnsupportedCrypto(3))
+        );
+    }
+
+    #[test]
+    fn recovery_code_normalizes_formats_and_verifies_checksum() {
+        let code = super::generate_recovery_code();
+        let normalized = code.normalized();
+        let formatted = code.formatted();
+        assert_eq!(normalized.len(), 24);
+        assert_eq!(formatted.len(), 29); // 24 + 5 hyphens
+        assert_eq!(formatted.split('-').count(), 6);
+        assert!(formatted.split('-').all(|g| g.len() == 4));
+
+        // Lowercase + spaces + O->0 / I->1 / L->1 normalization.
+        let messy = formatted
+            .to_lowercase()
+            .replace('-', " ")
+            .replace('0', "o")
+            .replace('1', "i");
+        assert_eq!(
+            super::check_recovery_code(&messy).unwrap().as_str(),
+            normalized.as_str()
+        );
+
+        // Single-character flip fails checksum.
+        let mut tampered = normalized.as_str().to_owned();
+        let first = tampered.as_bytes()[0];
+        let replacement = if first == b'0' { '1' } else { '0' };
+        tampered.replace_range(0..1, &replacement.to_string());
+        assert_eq!(
+            super::check_recovery_code(&tampered),
+            Err(super::RecoveryCodeProblem::BadChecksum)
+        );
+
+        assert_eq!(
+            super::check_recovery_code("   "),
+            Err(super::RecoveryCodeProblem::Empty)
+        );
+        assert_eq!(
+            super::check_recovery_code("ABCD-EFGH"),
+            Err(super::RecoveryCodeProblem::WrongLength)
+        );
+        assert_eq!(
+            super::check_recovery_code("UUUU-UUUU-UUUU-UUUU-UUUU-UUUU"),
+            Err(super::RecoveryCodeProblem::InvalidCharacter)
+        );
     }
 }

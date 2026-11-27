@@ -3,25 +3,26 @@
 //! holds the cloud sync switches. No row here is needed to use ShellAs.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
     avatar::Avatar,
     button::{Button, ButtonVariants as _},
     form::{Field, Form},
     h_flex,
-    input::{Input, InputContentType, InputState},
+    input::{Input, InputState},
     setting::{SettingField, SettingGroup, SettingItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use zeroize::Zeroizing;
 
 use super::describe::{auto_sync_label, notice_text};
-use super::model::AutoSync;
+use super::model::{AutoSync, CloudSyncStatus};
 use super::store::AccountStore;
 use crate::app::{
-    ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, EditAccountNickname,
-    RegisterAccount, RemoveAccountAvatar, SignInAccount, UploadCloudSyncNow,
+    ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, ConfirmCloudRollback,
+    CreateSyncKey, DiscardAndRebuildCloudSync, EditAccountNickname, MigrateCloudSync,
+    RecoverWithCode, RegisterAccount, RemoveAccountAvatar, RotateRecoveryCode, SignInAccount,
+    UploadCloudSyncNow,
 };
 use crate::i18n::t;
 use crate::settings::SettingsPanel;
@@ -223,9 +224,15 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
     let cloud_reader = account.clone();
     let cloud_writer = account.clone();
     let cloud_sync = SettingField::switch(
-        move |cx| cloud_reader.read(cx).snapshot().cloud_sync,
+        move |cx| {
+            let snap = cloud_reader.read(cx).snapshot();
+            snap.sync_enabled && snap.cloud_sync
+        },
         move |enabled, cx| {
-            cloud_writer.update(cx, |account, cx| account.set_cloud_sync(enabled, cx))
+            let sync_enabled = cloud_writer.read(cx).snapshot().sync_enabled;
+            if sync_enabled {
+                cloud_writer.update(cx, |account, cx| account.set_cloud_sync(enabled, cx));
+            }
         },
     )
     .default_value(false);
@@ -258,71 +265,403 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
         },
     )
     .default_value(true);
-    let remember_reader = account.clone();
-    let remember_writer = account.clone();
-    let remember = SettingField::switch(
-        move |cx| remember_reader.read(cx).snapshot().remember_sync_password,
-        move |enabled, cx| {
-            remember_writer.update(cx, |account, cx| {
-                account.set_remember_sync_password(enabled, cx)
-            })
-        },
-    )
-    .default_value(false);
-    let uploader = account.clone();
-    let upload = SettingField::render(move |_, _, cx| {
-        let snapshot = uploader.read(cx).snapshot();
-        // A stale cloud copy outranks "off": there is something up there
-        // that this account can no longer open, and the user should know.
-        let hint = if snapshot.sync_stale {
-            t!("settings.account.sync_stale")
-        } else if snapshot.cloud_sync {
-            snapshot
-                .last_sync_at
-                .clone()
-                .map(|at| t!("settings.account.last_sync", at = at))
-                .unwrap_or_else(|| t!("settings.account.never_synced"))
-        } else {
-            t!("settings.account.sync_off")
+
+    // Sync key status & primary recovery/migration actions.
+    let key_status_reader = account.clone();
+    let key_status = SettingField::render(move |_, _, cx| {
+        let snapshot = key_status_reader.read(cx).snapshot();
+        let theme = cx.theme();
+        let (badge_label, desc, tone) = match snapshot.cloud_sync_status {
+            CloudSyncStatus::DisabledByAdmin => (
+                t!("settings.account.status.disabled_by_admin"),
+                t!("settings.account.status.disabled_by_admin_desc"),
+                theme.muted_foreground,
+            ),
+            CloudSyncStatus::LegacyServer => (
+                t!("settings.account.status.legacy_server"),
+                t!("settings.account.status.legacy_server_desc"),
+                theme.muted_foreground,
+            ),
+            CloudSyncStatus::Unset => (
+                t!("settings.account.status.unset"),
+                t!("settings.account.status.unset_desc"),
+                theme.warning,
+            ),
+            CloudSyncStatus::DataCleared => (
+                t!("settings.account.status.data_cleared"),
+                t!("settings.account.status.data_cleared_desc"),
+                theme.warning,
+            ),
+            CloudSyncStatus::Unlocked => {
+                let desc = if snapshot.keychain_available {
+                    t!("settings.account.status.unlocked_desc")
+                } else {
+                    t!("settings.account.status.unlocked_memory")
+                };
+                (t!("settings.account.status.unlocked"), desc, theme.success)
+            }
+            CloudSyncStatus::LockedNeedsRelogin => (
+                t!("settings.account.status.locked"),
+                t!("settings.account.status.locked_desc"),
+                theme.muted_foreground,
+            ),
+            CloudSyncStatus::MigrationRequired => (
+                t!("settings.account.status.migration"),
+                t!("settings.account.status.migration_desc"),
+                theme.warning,
+            ),
+            CloudSyncStatus::NeedsRewrap => (
+                t!("settings.account.status.needs_rewrap"),
+                t!("settings.account.status.needs_rewrap_desc"),
+                theme.danger,
+            ),
+            CloudSyncStatus::SignedOut => (
+                t!("account.signed_out"),
+                t!("settings.account.signed_out_description"),
+                theme.muted_foreground,
+            ),
         };
-        let hint_color = if snapshot.sync_stale {
-            cx.theme().warning
-        } else {
-            cx.theme().muted_foreground
-        };
-        h_flex()
+        let mut actions = h_flex().gap_2().flex_wrap();
+        if snapshot.sync_enabled {
+            match snapshot.cloud_sync_status {
+                CloudSyncStatus::Unset | CloudSyncStatus::DataCleared => {
+                    actions = actions.child(
+                        Button::new("account-create-sync-key")
+                            .primary()
+                            .small()
+                            .label(t!("settings.account.action.create_key"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(CreateSyncKey), cx)
+                            }),
+                    );
+                }
+                CloudSyncStatus::LockedNeedsRelogin => {
+                    actions = actions
+                        .child(
+                            Button::new("account-relogin-unlock")
+                                .outline()
+                                .small()
+                                .label(t!("settings.account.action.relogin"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(SignInAccount), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("account-recover-with-code")
+                                .ghost()
+                                .small()
+                                .label(t!("settings.account.action.recover_with_code"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(RecoverWithCode), cx)
+                                }),
+                        );
+                }
+                CloudSyncStatus::MigrationRequired => {
+                    actions = actions
+                        .child(
+                            Button::new("account-migrate-sync")
+                                .primary()
+                                .small()
+                                .label(t!("settings.account.action.migrate"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(MigrateCloudSync), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("account-discard-rebuild")
+                                .danger()
+                                .small()
+                                .label(t!("settings.account.action.discard_rebuild"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
+                                }),
+                        );
+                }
+                CloudSyncStatus::NeedsRewrap => {
+                    actions = actions
+                        .child(
+                            Button::new("account-recover-with-code")
+                                .primary()
+                                .small()
+                                .label(t!("settings.account.action.recover_with_code"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(RecoverWithCode), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("account-discard-rebuild")
+                                .danger()
+                                .small()
+                                .label(t!("settings.account.action.discard_rebuild"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
+                                }),
+                        );
+                }
+                CloudSyncStatus::Unlocked => {
+                    actions = actions.child(
+                        Button::new("account-rotate-recovery")
+                            .outline()
+                            .small()
+                            .label(t!("settings.account.action.rotate_recovery"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(RotateRecoveryCode), cx)
+                            }),
+                    );
+                }
+                CloudSyncStatus::LegacyServer
+                | CloudSyncStatus::DisabledByAdmin
+                | CloudSyncStatus::SignedOut => {}
+            }
+        }
+        v_flex()
+            .id("account-sync-key-status")
+            .test_support()
+            .aria_label(badge_label.clone())
+            .w_full()
             .min_w_0()
             .gap_2()
             .child(
-                Button::new("account-upload")
-                    .outline()
-                    .small()
-                    .label(t!("settings.account.upload_now"))
-                    .disabled(!snapshot.cloud_sync)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(UploadCloudSyncNow), cx)
-                    }),
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(tone)
+                    .child(badge_label),
             )
             .child(
                 div()
                     .min_w_0()
                     .whitespace_normal()
                     .text_xs()
-                    .text_color(hint_color)
-                    .child(hint),
+                    .text_color(theme.muted_foreground)
+                    .child(desc),
             )
+            .child(actions)
+    });
+
+    // Recovery code summary & permanent recovery entry.
+    let recovery_reader = account.clone();
+    let recovery_field = SettingField::render(move |_, _, cx| {
+        let snapshot = recovery_reader.read(cx).snapshot();
+        let theme = cx.theme();
+        let text = if snapshot.has_recovery {
+            t!("settings.account.recovery_set")
+        } else {
+            t!("settings.account.recovery_missing")
+        };
+        let can_recover = snapshot.sync_enabled
+            && !matches!(
+                snapshot.cloud_sync_status,
+                CloudSyncStatus::LegacyServer
+                    | CloudSyncStatus::DisabledByAdmin
+                    | CloudSyncStatus::SignedOut
+            );
+        h_flex()
+            .id("account-recovery-status")
+            .test_support()
+            .aria_label(text.clone())
+            .min_w_0()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text),
+            )
+            .when(can_recover && snapshot.has_recovery, |row| {
+                row.child(
+                    Button::new("account-recovery-entry")
+                        .ghost()
+                        .small()
+                        .label(t!("settings.account.action.recover_with_code"))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(RecoverWithCode), cx)
+                        }),
+                )
+            })
+    });
+
+    let uploader = account.clone();
+    let upload = SettingField::render(move |_, _, cx| {
+        let snapshot = uploader.read(cx).snapshot();
+        let theme = cx.theme();
+        let can_sync_now = snapshot.sync_enabled
+            && snapshot.cloud_sync
+            && matches!(
+                snapshot.cloud_sync_status,
+                CloudSyncStatus::Unlocked | CloudSyncStatus::LegacyServer
+            );
+
+        let (hint, hint_color) = if !snapshot.sync_enabled {
+            (
+                t!("settings.account.status.disabled_by_admin_desc"),
+                theme.muted_foreground,
+            )
+        } else if snapshot.rollback_detected {
+            (t!("settings.account.status.rollback"), theme.danger)
+        } else if snapshot.cloud_sync_status == CloudSyncStatus::NeedsRewrap {
+            (
+                t!("settings.account.status.needs_rewrap_desc"),
+                theme.danger,
+            )
+        } else if snapshot.cloud_sync_status == CloudSyncStatus::MigrationRequired {
+            (t!("settings.account.status.migration_desc"), theme.warning)
+        } else if snapshot.cloud_sync_status == CloudSyncStatus::LockedNeedsRelogin {
+            (
+                t!("settings.account.status.locked_desc"),
+                theme.muted_foreground,
+            )
+        } else if let Some(err) = snapshot.last_sync_error.clone() {
+            (t!("settings.account.sync_error", error = err), theme.danger)
+        } else if snapshot.cloud_sync {
+            (
+                snapshot
+                    .last_sync_at
+                    .clone()
+                    .map(|at| t!("settings.account.last_sync", at = at))
+                    .unwrap_or_else(|| t!("settings.account.never_synced")),
+                theme.muted_foreground,
+            )
+        } else {
+            (t!("settings.account.sync_off"), theme.muted_foreground)
+        };
+
+        let mut row = h_flex()
+            .id("account-sync-status-area")
+            .test_support()
+            .aria_label(hint.clone())
+            .min_w_0()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                Button::new("account-upload")
+                    .outline()
+                    .small()
+                    .label(t!("settings.account.upload_now"))
+                    .disabled(!can_sync_now)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(UploadCloudSyncNow), cx)
+                    }),
+            );
+
+        // §7: When sync is blocked, failed, locked, mismatched, or rolled back,
+        // surface the exact actionable recovery button directly in the sync status area.
+        if snapshot.sync_enabled {
+            if snapshot.rollback_detected {
+                row = row.child(
+                    Button::new("account-sync-action-rollback")
+                        .primary()
+                        .small()
+                        .label(t!("settings.account.action.resolve_rollback"))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ConfirmCloudRollback), cx)
+                        }),
+                );
+            } else {
+                match snapshot.cloud_sync_status {
+                    CloudSyncStatus::LockedNeedsRelogin => {
+                        row = row.child(
+                            Button::new("account-sync-action-relogin")
+                                .primary()
+                                .small()
+                                .label(t!("settings.account.action.relogin"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(SignInAccount), cx)
+                                }),
+                        );
+                    }
+                    CloudSyncStatus::NeedsRewrap => {
+                        row = row
+                            .child(
+                                Button::new("account-sync-action-recover")
+                                    .primary()
+                                    .small()
+                                    .label(t!("settings.account.action.recover_with_code"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(RecoverWithCode), cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("account-sync-action-discard")
+                                    .danger()
+                                    .small()
+                                    .label(t!("settings.account.action.discard_rebuild"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(DiscardAndRebuildCloudSync),
+                                            cx,
+                                        )
+                                    }),
+                            );
+                    }
+                    CloudSyncStatus::MigrationRequired => {
+                        row = row
+                            .child(
+                                Button::new("account-sync-action-migrate")
+                                    .primary()
+                                    .small()
+                                    .label(t!("settings.account.action.migrate"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(MigrateCloudSync), cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("account-sync-action-discard")
+                                    .danger()
+                                    .small()
+                                    .label(t!("settings.account.action.discard_rebuild"))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(DiscardAndRebuildCloudSync),
+                                            cx,
+                                        )
+                                    }),
+                            );
+                    }
+                    CloudSyncStatus::Unset | CloudSyncStatus::DataCleared => {
+                        row = row.child(
+                            Button::new("account-sync-action-create")
+                                .primary()
+                                .small()
+                                .label(t!("settings.account.action.create_key"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(CreateSyncKey), cx)
+                                }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        v_flex().w_full().min_w_0().gap_2().child(row).child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(hint_color)
+                .child(hint),
+        )
     });
     SettingGroup::new()
         .title(t!("settings.account.group.cloud"))
         .items([
             SettingItem::new(t!("settings.account.cloud_sync"), cloud_sync)
                 .description(t!("settings.account.cloud_sync_description")),
+            SettingItem::new(t!("settings.account.sync_key_status"), key_status)
+                .layout(gpui_kit::Axis::Vertical),
+            SettingItem::new(t!("settings.account.recovery_status"), recovery_field),
             SettingItem::new(t!("settings.account.auto_sync"), auto_sync)
                 .description(t!("settings.account.auto_sync_description")),
             SettingItem::new(t!("settings.account.sync_config"), sync_config)
                 .description(t!("settings.account.sync_config_description")),
-            SettingItem::new(t!("settings.account.remember_password"), remember)
-                .description(t!("settings.account.remember_password_description")),
             SettingItem::new(t!("settings.account.sync_now"), upload)
                 .description(t!("settings.account.sync_now_description"))
                 .layout(gpui_kit::Axis::Vertical),
@@ -413,107 +752,6 @@ pub fn open_nickname_dialog(account: Entity<AccountStore>, window: &mut Window, 
                 .footer(commit_footer(
                     "account-nickname-commit",
                     t!("settings.account.save_nickname"),
-                ))
-                .on_ok({
-                    let form = form.clone();
-                    move |_, window, cx| form.update(cx, |form, cx| form.commit(window, cx))
-                })
-        }
-    });
-}
-
-/// 云同步密码: the login password a remembered token does not carry, asked
-/// for once when the first upload after a restart needs it. The account is
-/// optional, so the dialog can be dismissed and the upload simply waits.
-struct SyncPasswordForm {
-    account: Entity<AccountStore>,
-    input: Entity<InputState>,
-    error: Option<SharedString>,
-}
-
-impl SyncPasswordForm {
-    fn new(account: Entity<AccountStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
-        Self {
-            account,
-            input,
-            error: None,
-        }
-    }
-
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let password = Zeroizing::new(self.input.read(cx).value().to_string());
-        if password.is_empty() {
-            self.error = Some(t!("account.form.password.empty"));
-            cx.notify();
-            return false;
-        }
-        self.account
-            .update(cx, |account, cx| account.set_sync_password(password, cx));
-        window.close_dialog(cx);
-        true
-    }
-}
-
-impl Render for SyncPasswordForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        v_flex()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(t!("account.sync_password.description")),
-            )
-            .child(
-                Form::new().child(
-                    Field::new()
-                        .label(t!("account.field.password"))
-                        .required(true)
-                        .child(
-                            Input::new(&self.input)
-                                .id("account-sync-password")
-                                .small()
-                                .mask_toggle()
-                                .content_type(InputContentType::Password),
-                        ),
-                ),
-            )
-            .when_some(self.error.clone(), |view, error| {
-                view.child(
-                    div()
-                        .id("account-sync-password-error")
-                        .test_support()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(error),
-                )
-            })
-    }
-}
-
-/// Open the cloud sync password dialog.
-pub fn open_sync_password_dialog(account: Entity<AccountStore>, window: &mut Window, cx: &mut App) {
-    if !account.read(cx).is_signed_in() {
-        return;
-    }
-    let form = cx.new(|cx| SyncPasswordForm::new(account, window, cx));
-    window.open_dialog(cx, {
-        let form = form.clone();
-        move |dialog, _, _| {
-            dialog
-                .title(t!("account.sync_password.title"))
-                .overlay_closable(true)
-                .child(form.clone())
-                .footer(commit_footer(
-                    "account-sync-password-commit",
-                    t!("account.sync_password.commit"),
                 ))
                 .on_ok({
                     let form = form.clone();

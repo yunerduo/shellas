@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
     form::{Field, Form},
     h_flex,
@@ -22,13 +23,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
+use super::cloud_sync::check_recovery_code;
 use super::describe::{
     account_error, code_error, code_problem, email_problem, new_password_problem, phone_problem,
-    reset_error, username_problem,
+    recovery_code_problem, recovery_unlock_error, reset_error, username_problem,
 };
 use super::model::{
     AccountPhase, check_code, check_email, check_login_password, check_new_password, check_phone,
-    check_required_email, check_username,
+    check_required_email, check_username, is_weak_password,
 };
 use super::service::{AccountError, CodeSent};
 use super::store::AccountStore;
@@ -73,6 +75,10 @@ struct LoginForm {
     email: Entity<InputState>,
     phone: Entity<InputState>,
     code: Entity<InputState>,
+    /// Recovery code input offered before clearing cloud data during password reset.
+    recovery_code: Entity<InputState>,
+    /// User explicitly confirmed clearing cloud sync data when no local DEK is held.
+    confirm_clear: bool,
     /// A code request is in flight.
     code_sending: bool,
     /// A password reset is in flight.
@@ -97,6 +103,9 @@ impl LoginForm {
         let email = cx.new(|cx| InputState::new(window, cx));
         let phone = cx.new(|cx| InputState::new(window, cx));
         let code = cx.new(|cx| InputState::new(window, cx));
+        let recovery_code = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("account.recover_code.code_placeholder"))
+        });
         let subscription = cx.observe_in(&account, window, |this, account, window, cx| {
             let (signed_in, error) = {
                 let account = account.read(cx);
@@ -142,6 +151,8 @@ impl LoginForm {
             email,
             phone,
             code,
+            recovery_code,
+            confirm_clear: false,
             code_sending: false,
             resetting: false,
             resend_at: None,
@@ -406,6 +417,25 @@ impl LoginForm {
         cx.notify();
     }
 
+    fn unlock_reset_with_recovery(&mut self, cx: &mut Context<Self>) {
+        let raw = self.recovery_code.read(cx).value().to_string();
+        let result = self.account.update(cx, |account, cx| {
+            account.unlock_with_recovery_code(&raw, cx)
+        });
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.confirm_clear = false;
+                self.notice = Some(t!("account.forgot.recovery_unlocked"));
+            }
+            Err(err) => {
+                self.notice = None;
+                self.error = Some(recovery_unlock_error(err));
+            }
+        }
+        cx.notify();
+    }
+
     fn submit_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let email = self.email.read(cx).value().to_string();
         if let Err(problem) = check_required_email(&email) {
@@ -425,6 +455,23 @@ impl LoginForm {
             cx.notify();
             return;
         }
+        let has_dek = self.account.read(cx).has_dek();
+        let (sync_key, confirm_clear) = if has_dek {
+            match self
+                .account
+                .read(cx)
+                .prepare_reset_sync_key(password.as_str())
+            {
+                Ok(key) => (key, false),
+                Err(error) => {
+                    self.error = Some(account_error(&error));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            (None, self.confirm_clear)
+        };
         let Some(service) = self.account.read(cx).service() else {
             self.error = Some(account_error(&AccountError::Network(String::new())));
             cx.notify();
@@ -438,7 +485,13 @@ impl LoginForm {
             let code = code.trim().to_string();
             let result = cx
                 .background_spawn(async move {
-                    service.reset_password(&email, &code, password.as_str())
+                    service.reset_password(
+                        &email,
+                        &code,
+                        password.as_str(),
+                        sync_key.as_ref(),
+                        confirm_clear,
+                    )
                 })
                 .await;
             this.update_in(cx, |form, window, cx| form.apply_reset(result, window, cx))
@@ -462,6 +515,7 @@ impl LoginForm {
                     .update(cx, |account, cx| account.forget_after_reset(cx));
                 self.mode = LoginMode::SignIn;
                 self.reset_step = ResetStep::Email;
+                self.confirm_clear = false;
                 self.error = None;
                 self.resend_at = None;
                 self.notice = Some(t!("account.forgot.done"));
@@ -616,6 +670,21 @@ impl Render for LoginForm {
         };
 
         let mut fields = Form::new();
+        let typed_password = self.password.read(cx).value().to_string();
+        let show_weak_hint = (register || resetting_code)
+            && !typed_password.is_empty()
+            && is_weak_password(&typed_password);
+        let has_dek = self.account.read(cx).has_dek();
+        let recovery_text = self.recovery_code.read(cx).value().to_string();
+        let recovery_checksum_hint =
+            if resetting_code && !has_dek && !recovery_text.trim().is_empty() {
+                match check_recovery_code(&recovery_text) {
+                    Ok(_) => Some((t!("account.recovery.problem.valid"), theme.success)),
+                    Err(problem) => Some((recovery_code_problem(problem), theme.warning)),
+                }
+            } else {
+                None
+            };
         match self.mode {
             LoginMode::SignIn => {
                 fields = fields
@@ -650,6 +719,37 @@ impl Render for LoginForm {
                 fields = fields
                     .child(self.code_field(working, t!("account.field.code_hint"), send))
                     .child(self.password_field(t!("account.field.new_password"), working));
+                if !has_dek {
+                    let unlock_form = form.clone();
+                    fields = fields.child(
+                        Field::new()
+                            .label(t!("account.forgot.recovery_code"))
+                            .description(t!("account.forgot.recovery_hint"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.recovery_code)
+                                                .id("account-reset-recovery-code")
+                                                .disabled(working),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("account-reset-recovery-unlock")
+                                            .outline()
+                                            .label(t!("account.forgot.recovery_unlock"))
+                                            .disabled(working)
+                                            .on_click(move |_, _, cx| {
+                                                unlock_form.update(cx, |form, cx| {
+                                                    form.unlock_reset_with_recovery(cx)
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
             }
             LoginMode::Reset => {
                 fields = fields.child(self.email_field(true, working));
@@ -706,6 +806,40 @@ impl Render for LoginForm {
                     .child(description),
             )
             .child(fields)
+            .when(show_weak_hint, |view| {
+                view.child(message_block(
+                    "account-password-weak-hint",
+                    t!("account.form.password.weak_hint"),
+                    theme.warning,
+                    theme.radius,
+                ))
+            })
+            .when_some(recovery_checksum_hint, |view, (text, tone)| {
+                view.child(
+                    div()
+                        .id("account-reset-recovery-hint")
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(tone)
+                        .whitespace_normal()
+                        .child(text),
+                )
+            })
+            .when(resetting_code && !has_dek, |view| {
+                view.child(
+                    Checkbox::new("account-reset-confirm-clear")
+                        .label(t!("account.forgot.clear_confirm"))
+                        .checked(self.confirm_clear)
+                        .disabled(working)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.confirm_clear = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.mode == LoginMode::SignIn, |view| {
                 view.child(
                     h_flex().w_full().justify_end().child(

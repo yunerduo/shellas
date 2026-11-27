@@ -99,6 +99,9 @@ account.form.password.classes:
 account.form.password.mismatch:
   zh-CN: 两次输入的密码不一致
   en: The two passwords do not match
+account.form.password.weak_hint:
+  zh-CN: 提示：该密码较弱。云同步密钥由登录密码保护，建议使用 12 位以上且包含大小写字母、数字和符号的强密码。
+  en: "Tip: this password is weak. Your cloud sync key is protected by your login password; use at least 12 characters with mixed case, digits, and symbols."
 account.form.email.invalid:
   zh-CN: 邮箱地址格式不对
   en: That email address is not valid
@@ -181,6 +184,21 @@ account.forgot.change_email:
 account.forgot.done:
   zh-CN: 密码已重置，请用新密码登录。
   en: The password was reset. Sign in with the new one.
+account.forgot.recovery_hint:
+  zh-CN: 本机没有云同步密钥。如需保留云端配置，请先输入 24 位恢复码解锁；否则重置将清除云端旧配置。
+  en: This computer does not hold your cloud sync key. Enter your 24-character recovery code first to keep cloud data; otherwise resetting will clear cloud sync data.
+account.forgot.recovery_code:
+  zh-CN: 恢复码（可选，用于保留云端数据）
+  en: Recovery code (optional, to keep cloud data)
+account.forgot.recovery_unlock:
+  zh-CN: 解锁同步密钥
+  en: Unlock sync key
+account.forgot.recovery_unlocked:
+  zh-CN: 已解锁云同步密钥，重置密码后云端配置将保留。
+  en: Cloud sync key unlocked. Your cloud data will be kept after resetting the password.
+account.forgot.clear_confirm:
+  zh-CN: 我已知晓重置密码将清除云端同步的配置和主机数据
+  en: I understand resetting the password will clear my cloud-synced settings and hosts
 
 # 修改密码: the current password or a code mailed to the account. Either way
 # every session ends, this computer's included.
@@ -188,11 +206,11 @@ account.change_password.title:
   zh-CN: 修改密码
   en: Change password
 account.change_password.description_current:
-  zh-CN: 输入当前密码和新密码。改完后所有设备都要重新登录，云端同步也需要用新密码重新上传。
-  en: Enter your current password and a new one. Every device will have to sign in again, and cloud sync has to be uploaded again with the new password.
+  zh-CN: 输入当前密码和新密码。改完后云同步密钥会随新密码重新封装，所有设备都需要用新密码重新登录。
+  en: Enter your current password and a new one. Your cloud sync key will be re-wrapped for the new password, and every device will have to sign in again.
 account.change_password.description_email:
-  zh-CN: 用账号邮箱收验证码，再设置新密码。改完后所有设备都要重新登录，云端同步也需要用新密码重新上传。
-  en: Get a code at the account's email, then choose a new password. Every device will have to sign in again, and cloud sync has to be uploaded again with the new password.
+  zh-CN: 用账号邮箱收验证码，再设置新密码。改完后所有设备都要重新登录。
+  en: Get a code at the account's email, then choose a new password. Every device will have to sign in again.
 account.change_password.mode_current:
   zh-CN: 用当前密码
   en: Current password
@@ -303,6 +321,39 @@ account.error.not_supported:
 account.error.avatar_format:
   zh-CN: 服务器不接受这个图片格式，请换一张。
   en: The server does not accept this picture's format. Choose another one.
+account.error.recovery_required:
+  zh-CN: 必须同时生成恢复码才能启用云同步密钥。
+  en: A recovery code is required to enable the cloud sync key.
+account.error.sync_key_required:
+  zh-CN: 修改密码时必须同步更新云同步密钥封装。
+  en: Updating the cloud sync key wrap is required when changing your password.
+account.error.reauth_failed:
+  zh-CN: 当前登录密码不正确，请重新输入。
+  en: Current login password is incorrect.
+account.error.recovery_immutable:
+  zh-CN: 该操作不允许改写恢复码封装，请使用「轮换恢复码」功能。
+  en: This operation cannot modify the recovery code wrap; use Rotate recovery code instead.
+account.error.sync_key_not_applicable:
+  zh-CN: 该账号尚未启用新版云同步密钥，不支持携带密钥重置。
+  en: This account does not have a new cloud sync key yet.
+account.error.clear_confirmation_required:
+  zh-CN: 未提供同步密钥，重置将清除云端数据，请先确认清除或用恢复码解锁。
+  en: Resetting without the sync key will clear cloud data; confirm clearing or unlock with your recovery code first.
+account.error.sync_key_conflict:
+  zh-CN: 其他设备已先创建或更新了云同步密钥，请重试或用恢复码恢复。
+  en: Another device updated the cloud sync key first. Try again or recover with your recovery code.
+account.error.crypto_upgrade_required:
+  zh-CN: 账号已升级到新版云同步密钥，不再接受旧版加密写入。
+  en: This account uses the new cloud sync key and no longer accepts legacy encrypted uploads.
+account.error.sync_key_rate_limited:
+  zh-CN: 密钥操作过于频繁，请稍后再试。
+  en: Too many sync key operations. Try again later.
+account.error.sync_state_rate_limited:
+  zh-CN: 状态上报过于频繁，请稍后再试。
+  en: Too many sync state updates. Try again later.
+account.error.missing_crypto_header:
+  zh-CN: 服务器返回的文档缺少加密版本标识，已中止读取。
+  en: The server response is missing the document encryption header; aborted.
 
 account.avatar.prompt:
   zh-CN: 选择头像
@@ -369,8 +420,29 @@ account.notify.phone_not_applied:
   zh-CN: 账号已创建，但手机号暂未生效。可以之后再补。
   en: The account was created, but the phone number did not take effect. You can add it later.
 account.notify.password_changed:
-  zh-CN: 密码已修改，所有设备都需要重新登录；云端同步需要用新密码重新上传。
-  en: The password was changed. Every device has to sign in again, and cloud sync has to be uploaded again with the new password.
+  zh-CN: 密码已修改，所有设备均已退出登录，请使用新密码重新登录。
+  en: The password was changed. Every device has been signed out; sign in again with your new password.
+account.notify.key_created:
+  zh-CN: 云同步密钥已生成并解锁。
+  en: Cloud sync key created and unlocked.
+account.notify.recovery_rotated:
+  zh-CN: 恢复码已轮换，旧恢复码已失效。
+  en: Recovery code rotated. The previous recovery code is no longer valid.
+account.notify.recovered:
+  zh-CN: 已通过恢复码重新封装同步密钥并恢复同步。
+  en: Cloud sync key re-wrapped with your recovery code and sync resumed.
+account.notify.migrated:
+  zh-CN: 已完成一次性迁移，云端配置已升级为新版加密。
+  en: Migration complete. Cloud data has been upgraded to the new encryption.
+account.notify.discarded_rebuilt:
+  zh-CN: 已清除云端旧配置并用本机数据重建同步。
+  en: Legacy cloud data discarded and rebuilt from this computer.
+account.notify.needs_rewrap:
+  zh-CN: 云同步密钥封装失配，已停止上传。请打开账号设置用恢复码恢复或丢弃重建。
+  en: Cloud sync key wrap mismatch. Uploads paused; open account settings to recover with your recovery code or discard and rebuild.
+account.notify.migration_required:
+  zh-CN: 检测到旧版云端同步配置，请打开账号设置完成一次性迁移或丢弃重建。
+  en: Legacy cloud sync data detected. Open account settings to migrate or discard and rebuild.
 account.notify.email_changed:
   zh-CN: 邮箱已改为 %{email}。
   en: The email address is now %{email}.
@@ -396,8 +468,11 @@ account.sync_conflict.description:
   zh-CN: 以下内容两边不一样：%{kinds}。要保留哪一份？
   en: "These differ: %{kinds}. Which should be kept?"
 account.sync_conflict.unreadable:
-  zh-CN: 云端有一份是用旧密码加密的，暂时只能用本机覆盖。
-  en: Part of the cloud was sealed with an older password, so only this computer's copy can be used.
+  zh-CN: 云端有一份配置无法用当前同步密钥解开，暂时只能用本机覆盖或前往账号设置恢复。
+  en: Part of the cloud could not be opened with the current sync key; overwrite from this computer or recover in account settings.
+account.sync_conflict.partly_applied:
+  zh-CN: 云端有一份打不开，只应用了能打开的那份。请前往账号设置检查同步密钥状态后再同步。
+  en: One cloud document would not open, so only the other one was applied. Check your sync key status in account settings and sync again.
 account.sync_conflict.cloud:
   zh-CN: 云端为主
   en: Cloud wins
@@ -420,15 +495,142 @@ account.sync_conflict.confirm:
   zh-CN: 覆盖云端
   en: Overwrite
 
-account.sync_password.title:
-  zh-CN: 输入同步密码
-  en: Enter the sync password
-account.sync_password.description:
-  zh-CN: 同步内容用账号密码加密。为了继续上传，请再输入一次账号密码。
-  en: Synced documents are encrypted with your account password. Enter it once more to continue the upload.
-account.sync_password.commit:
-  zh-CN: 继续
-  en: Continue
+# 恢复码一次性展示与各类同步密钥对话框
+account.recovery.title:
+  zh-CN: 保存你的恢复码
+  en: Save your recovery code
+account.recovery.description:
+  zh-CN: 请立即抄写或离线保存以下 24 位恢复码。该恢复码仅在此处显示一次，服务器不保存明文。如果以后忘记密码或更换设备时密钥封装失配，只有凭此恢复码才能找回云端配置。
+  en: Write down or store this 24-character recovery code offline now. It is shown only once and the server never sees it. If you forget your password or encounter a key mismatch, this code is the only way to recover your cloud data.
+account.recovery.copy:
+  zh-CN: 复制恢复码
+  en: Copy recovery code
+account.recovery.copied:
+  zh-CN: 已复制到剪贴板
+  en: Copied to clipboard
+account.recovery.confirm_saved:
+  zh-CN: 我已妥善保存此恢复码
+  en: I have saved this recovery code
+account.recovery.done:
+  zh-CN: 完成
+  en: Done
+account.recovery.problem.empty:
+  zh-CN: 请输入 24 位恢复码
+  en: Enter the 24-character recovery code
+account.recovery.problem.wrong_length:
+  zh-CN: 恢复码应为 24 个字符（6 组 4 位）
+  en: Recovery code must be 24 characters (6 groups of 4)
+account.recovery.problem.invalid_char:
+  zh-CN: 包含无效字符，请检查输入（仅支持 Crockford Base32 字符）
+  en: Contains invalid characters (only Crockford Base32 characters are valid)
+account.recovery.problem.bad_checksum:
+  zh-CN: 校验位不匹配，请检查是否输错或漏输字符
+  en: Checksum mismatch; check for typos or missing characters
+account.recovery.problem.valid:
+  zh-CN: 格式与校验位正确
+  en: Format and checksum valid
+account.recovery.error.rate_limited:
+  zh-CN: 连续验证失败次数过多，请 %{seconds} 秒后再试。
+  en: Too many failed attempts. Try again in %{seconds}s.
+account.recovery.error.no_recovery_key:
+  zh-CN: 云端未记录该账号的恢复码封装，无法用恢复码解锁。
+  en: No recovery key wrap is stored for this account.
+account.recovery.error.unwrap_failed:
+  zh-CN: 恢复码不正确，无法解开云同步密钥。
+  en: Incorrect recovery code; could not unlock the cloud sync key.
+
+account.create_key.title:
+  zh-CN: 生成云同步密钥
+  en: Create cloud sync key
+account.create_key.description:
+  zh-CN: 输入当前登录密码以生成本账号的云同步密钥与 24 位恢复码。生成后请务必保存恢复码。
+  en: Enter your current login password to generate a cloud sync key and a 24-character recovery code. Be sure to save the recovery code afterward.
+account.create_key.commit:
+  zh-CN: 生成密钥
+  en: Generate key
+
+account.rotate_recovery.title:
+  zh-CN: 轮换恢复码
+  en: Rotate recovery code
+account.rotate_recovery.description:
+  zh-CN: 轮换恢复码会生成一个新的 24 位恢复码并立即作废旧恢复码。需要验证当前登录密码。
+  en: Rotating generates a new 24-character recovery code and invalidates the old one immediately. Your current login password is required.
+account.rotate_recovery.commit:
+  zh-CN: 轮换恢复码
+  en: Rotate recovery code
+
+account.recover_code.title:
+  zh-CN: 用恢复码恢复同步密钥
+  en: Recover sync key with recovery code
+account.recover_code.description:
+  zh-CN: 输入 24 位恢复码解开云同步密钥，并输入当前登录密码重新封装，随后恢复云同步。
+  en: Enter your 24-character recovery code to unlock the sync key, and your current login password to re-wrap it and resume syncing.
+account.recover_code.code_label:
+  zh-CN: 恢复码（6 组 4 位）
+  en: Recovery code (6 groups of 4)
+account.recover_code.code_placeholder:
+  zh-CN: XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+  en: XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+account.recover_code.password_label:
+  zh-CN: 当前登录密码
+  en: Current login password
+account.recover_code.commit:
+  zh-CN: 恢复并重新封装
+  en: Recover and re-wrap
+
+account.migrate.title:
+  zh-CN: 一次性迁移云端同步
+  en: One-time cloud sync migration
+account.migrate.description:
+  zh-CN: 需要输入一次旧的同步密码来升级云端配置；如果已经忘记，可选择丢弃云端旧配置并用本机重建。
+  en: Enter your old sync password once to upgrade cloud data. If you forgot it, discard the legacy cloud copy and rebuild from this computer.
+account.migrate.old_sync_password:
+  zh-CN: 旧同步密码
+  en: Old sync password
+account.migrate.login_password:
+  zh-CN: 当前登录密码
+  en: Current login password
+account.migrate.commit:
+  zh-CN: 开始迁移
+  en: Migrate now
+account.migrate.forgot_old:
+  zh-CN: 忘记旧同步密码，丢弃并重建…
+  en: Forgot old password, discard and rebuild…
+
+account.discard.title:
+  zh-CN: 丢弃云端旧配置并重建
+  en: Discard legacy cloud data and rebuild
+account.discard.description:
+  zh-CN: 该操作会删除云端全部旧版同步配置，其他设备上的旧配置也会失效，随后用这台电脑的当前配置重新加密上传。
+  en: This will delete all legacy cloud sync data, invalidating legacy copies on other devices, and rebuild the cloud from this computer.
+account.discard.login_password_hint:
+  zh-CN: 账号尚未建立新版同步密钥，请输入当前登录密码以生成新密钥与恢复码。
+  en: This account does not have a new sync key yet. Enter your current login password to create one with a recovery code.
+account.discard.confirm_check:
+  zh-CN: 我已知晓会删除云端旧配置，且其他设备上的旧配置也会失效
+  en: I understand legacy cloud data will be deleted and invalidated on other devices
+account.discard.commit:
+  zh-CN: 丢弃并重建
+  en: Discard and rebuild
+account.discard.second_confirm_title:
+  zh-CN: 确认永久删除云端旧配置？
+  en: Permanently delete legacy cloud data?
+account.discard.second_confirm_desc:
+  zh-CN: 云端旧版同步数据将被立即删除且无法撤销，随后会用本机数据重建云端配置。是否继续？
+  en: Legacy cloud sync data will be permanently deleted and cannot be undone, then rebuilt from this computer. Continue?
+account.discard.second_confirm_ok:
+  zh-CN: 确认删除并重建
+  en: Delete and rebuild
+
+account.rollback.title:
+  zh-CN: 云端版本比本机记录旧
+  en: Cloud version is older than recorded
+account.rollback.description:
+  zh-CN: 检测到云端「%{kind}」版本（v%{server}）比本机上次记录的版本（v%{local}）更旧。可能是服务端发生了回滚或账号数据被重置。为防止静默覆盖，请确认是否继续同步。
+  en: Cloud %{kind} version (v%{server}) is older than the last version seen on this computer (v%{local}). The server may have been rolled back or reset. Confirm before continuing to avoid silent overwrites.
+account.rollback.confirm:
+  zh-CN: 确认继续同步
+  en: Continue syncing
 
 # 设置 › 账号
 settings.category.account:
@@ -539,12 +741,6 @@ settings.account.auto_sync.local:
 settings.account.auto_sync.merge:
   zh-CN: 合并差异
   en: Merge changes
-settings.account.remember_password:
-  zh-CN: 记住同步密码
-  en: Remember the sync password
-settings.account.remember_password_description:
-  zh-CN: 下次启动后自动继续同步。密码保存在系统钥匙串。
-  en: Keep syncing after a restart. The password is kept in the system keychain.
 settings.account.sync_now:
   zh-CN: 立即同步
   en: Sync now
@@ -647,9 +843,96 @@ settings.account.never_synced:
 settings.account.sync_off:
   zh-CN: 云同步已关闭
   en: Cloud sync is off
-settings.account.sync_stale:
-  zh-CN: 同步密码已过期，需要重新上传
-  en: Sync password expired; upload again
+settings.account.sync_key_status:
+  zh-CN: 同步密钥
+  en: Sync key
+settings.account.recovery_status:
+  zh-CN: 恢复码
+  en: Recovery code
+settings.account.recovery_set:
+  zh-CN: 已生成（仅在生成时可见一次）
+  en: Generated (shown only once when created)
+settings.account.recovery_missing:
+  zh-CN: 未生成
+  en: Not generated
+settings.account.status.unlocked:
+  zh-CN: 已解锁
+  en: Unlocked
+settings.account.status.unlocked_desc:
+  zh-CN: 同步密钥已解锁，使用登录密码加密保护。
+  en: Sync key is unlocked and protected by your login password.
+settings.account.status.unlocked_memory:
+  zh-CN: 已解锁（仅本次运行有效，系统钥匙串不可用）
+  en: Unlocked (this session only; system keychain unavailable)
+settings.account.status.unset:
+  zh-CN: 未设置
+  en: Not set
+settings.account.status.unset_desc:
+  zh-CN: 尚未生成云同步密钥。生成同步密钥和恢复码后即可开启云同步。
+  en: No cloud sync key yet. Generate a sync key and recovery code to start syncing.
+settings.account.status.data_cleared:
+  zh-CN: 云端数据已清除
+  en: Cloud data cleared
+settings.account.status.data_cleared_desc:
+  zh-CN: 云端同步数据已被清除。重新生成同步密钥后可从本机上传。
+  en: Cloud sync data was cleared. Generate a new sync key to upload from this computer.
+settings.account.status.locked:
+  zh-CN: 未解锁
+  en: Locked
+settings.account.status.locked_desc:
+  zh-CN: 重新登录一次以解锁云端配置。
+  en: Sign in again once to unlock your cloud configuration.
+settings.account.status.migration:
+  zh-CN: 需要一次性迁移
+  en: Migration required
+settings.account.status.migration_desc:
+  zh-CN: 检测到旧版同步配置。输入一次旧同步密码即可升级；若已忘记，可丢弃云端旧配置并用本机重建。
+  en: Legacy cloud sync data found. Enter your old sync password once to upgrade, or discard and rebuild from this computer.
+settings.account.status.needs_rewrap:
+  zh-CN: 封装失配
+  en: Key wrap mismatch
+settings.account.status.needs_rewrap_desc:
+  zh-CN: 当前登录密码无法解开云端同步密钥，已停止上传。请用恢复码恢复，或丢弃云端旧配置并重建。
+  en: Current login password cannot unlock the cloud sync key; uploads are paused. Recover with your recovery code or discard and rebuild.
+settings.account.status.legacy_server:
+  zh-CN: 兼容模式
+  en: Legacy mode
+settings.account.status.legacy_server_desc:
+  zh-CN: 服务器尚未开启新同步密钥，当前维持兼容模式。
+  en: The server has not enabled the new sync key yet; staying in legacy mode.
+settings.account.status.disabled_by_admin:
+  zh-CN: 管理员已停用云同步
+  en: Cloud sync disabled by administrator
+settings.account.status.disabled_by_admin_desc:
+  zh-CN: 管理员已关闭此账号的云同步功能，当前无法同步。
+  en: An administrator has disabled cloud sync for this account.
+settings.account.status.rollback:
+  zh-CN: 云端版本比本机记录旧
+  en: Cloud version older than recorded
+settings.account.sync_error:
+  zh-CN: 同步失败：%{error}
+  en: "Sync failed: %{error}"
+settings.account.action.relogin:
+  zh-CN: 重新登录解锁
+  en: Sign in to unlock
+settings.account.action.create_key:
+  zh-CN: 生成同步密钥与恢复码
+  en: Generate sync key & recovery code
+settings.account.action.rotate_recovery:
+  zh-CN: 轮换恢复码
+  en: Rotate recovery code
+settings.account.action.recover_with_code:
+  zh-CN: 用恢复码恢复
+  en: Recover with recovery code
+settings.account.action.migrate:
+  zh-CN: 一次性迁移
+  en: One-time migration
+settings.account.action.discard_rebuild:
+  zh-CN: 丢弃并重建
+  en: Discard and rebuild
+settings.account.action.resolve_rollback:
+  zh-CN: 确认版本回退
+  en: Review version rollback
 
 # Given to the model when the user has an account. The name is a reference,
 # not a required form of address: repeating it is the failure this wording

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -16,8 +16,99 @@ pub const API_BASE: &str = "https://shellas.agree.host";
 /// The largest picture the server takes, in bytes: 2 MiB.
 pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
+/// The `recovery` wrap inside `sync_key` (or `rotate_recovery`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryKeyData {
+    pub ciphertext: String,
+    pub salt: String,
+}
+
+/// Client-submitted `sync_key` payload (no `set_at`; assigned by server).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncKeyUpload {
+    pub version: i64,
+    pub ciphertext: String,
+    pub salt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryKeyData>,
+}
+
+/// Server-returned `sync_key` object (contract §4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncKey {
+    pub version: i64,
+    pub ciphertext: String,
+    pub salt: String,
+    #[serde(default)]
+    pub recovery: Option<RecoveryKeyData>,
+    #[serde(default)]
+    pub set_at: String,
+}
+
+/// Tri-state representation of `sync_key` in register / login / refresh / me
+/// responses (contract §4.1 & client design §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServerSyncKey {
+    /// Key absent from JSON: legacy server that does not support DEK yet.
+    #[default]
+    Unsupported,
+    /// `"sync_key": null`: new server, account has not set a DEK (`dek_version=0`).
+    Unset,
+    /// `"sync_key": { ... }`: new server, DEK is configured (`dek_version=1`).
+    Set(SyncKey),
+}
+
+impl ServerSyncKey {
+    pub fn as_set(&self) -> Option<&SyncKey> {
+        match self {
+            Self::Set(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        matches!(self, Self::Set(_))
+    }
+}
+
+/// How the client proved possession of the DEK when calling `PUT /me/sync-key`
+/// with `mode=rewrap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewrapVia {
+    Password,
+    Recovery,
+}
+
+impl RewrapVia {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+/// Request body for `PUT /api/v1/me/sync-key` (contract §4.6).
+#[derive(Clone)]
+pub enum SyncKeyRequest {
+    Create {
+        expect_dek_version: i64,
+        sync_key: SyncKeyUpload,
+    },
+    Rewrap {
+        expect_dek_version: i64,
+        current_password: Zeroizing<String>,
+        via: RewrapVia,
+        sync_key: SyncKeyUpload,
+    },
+    RotateRecovery {
+        current_password: Zeroizing<String>,
+        recovery: RecoveryKeyData,
+    },
+}
+
 /// The account's profile as the server returns it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MeReply {
     pub username: String,
     pub email: Option<String>,
@@ -31,6 +122,35 @@ pub struct MeReply {
     pub used_bytes: u64,
     pub sync_salt: String,
     pub created_at: String,
+    /// Tri-state `sync_key` from register / login / refresh / me.
+    pub sync_key: ServerSyncKey,
+    /// Display-only DEK mismatch state (`""` or `"needs_rewrap"`).
+    pub dek_state: String,
+    /// Account-level switch from admin; defaults to `true` on older servers.
+    pub sync_enabled: bool,
+    /// Whether self-service password reset is enabled; defaults to `true`.
+    pub allow_self_reset: bool,
+}
+
+impl Default for MeReply {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            email: None,
+            nickname: None,
+            avatar_url: None,
+            profile_version: 0,
+            profile_updated_at: String::new(),
+            quota_bytes: 0,
+            used_bytes: 0,
+            sync_salt: String::new(),
+            created_at: String::new(),
+            sync_key: ServerSyncKey::Unsupported,
+            dek_state: String::new(),
+            sync_enabled: true,
+            allow_self_reset: true,
+        }
+    }
 }
 
 /// What the profile endpoints return: the five fields they share.
@@ -76,6 +196,26 @@ pub struct DocumentReply {
     pub size: u64,
     pub sha256: String,
     pub created_at: String,
+    /// Document encryption scheme (`1` or `2`), required on new servers.
+    pub crypto: Option<u8>,
+}
+
+/// One entry returned by `GET /api/v1/sync/documents` (contract §4.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedDocument {
+    pub kind: SyncKind,
+    pub version: i64,
+    pub size: u64,
+    pub sha256: String,
+    pub crypto: u8,
+    pub created_at: String,
+}
+
+/// Downloaded document bytes along with the required `X-Doc-Crypto` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedDocument {
+    pub bytes: Vec<u8>,
+    pub crypto: u8,
 }
 
 /// Which cloud sync document a request is about.
@@ -90,6 +230,14 @@ impl SyncKind {
         match self {
             Self::Settings => "settings",
             Self::Hosts => "hosts",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "settings" => Some(Self::Settings),
+            "hosts" => Some(Self::Hosts),
+            _ => None,
         }
     }
 
@@ -138,6 +286,28 @@ pub enum AccountError {
     /// The mail server could not be reached, refused the login or the
     /// message. Worth trying again.
     EmailSendFailed,
+    /// `400 recovery_required`: creating/registering a DEK requires a recovery wrap.
+    RecoveryRequired,
+    /// `400 sync_key_required`: changing password on a `dek_version=1` account requires `sync_key`.
+    SyncKeyRequired,
+    /// `401 reauth_failed`: `current_password` verification failed on `rewrap`/`rotate_recovery`.
+    ReauthFailed,
+    /// `409 recovery_immutable`: attempted to alter `recovery_*` outside `rotate_recovery`.
+    RecoveryImmutable,
+    /// `409 sync_key_not_applicable`: reset with `sync_key` on a `dek_version=0` account.
+    SyncKeyNotApplicable,
+    /// `409 clear_confirmation_required`: reset without `sync_key` on `dek_version=1` needs `confirm_clear=true`.
+    ClearConfirmationRequired,
+    /// `409 sync_key_conflict`: concurrent `create` or `expect_dek_version` mismatch; carries winner's `sync_key`.
+    SyncKeyConflict(Box<Option<SyncKey>>),
+    /// `409 crypto_upgrade_required`: `dek_version=1` account refused `crypto=1` upload.
+    CryptoUpgradeRequired,
+    /// `429 sync_key_rate_limited`: `PUT /me/sync-key` rate limit exceeded.
+    SyncKeyRateLimited,
+    /// `429 sync_state_rate_limited`: `POST /me/sync-state` rate limit exceeded.
+    SyncStateRateLimited,
+    /// Downloaded document response lacked a valid `X-Doc-Crypto` header.
+    MissingCryptoHeader,
     /// The server has no route for this yet. Local state stays as it is.
     NotSupported,
 }
@@ -183,7 +353,12 @@ pub trait AccountService: Send + Sync + 'static {
         email: Option<&str>,
         phone: Option<&str>,
         verification_code: Option<&str>,
+        sync_key: Option<&SyncKeyUpload>,
     ) -> Result<RegisterReply, AccountError>;
+    /// Refresh the current session token and receive the updated user + `sync_key`.
+    fn refresh(&self, _token: &str) -> Result<AuthReply, AccountError> {
+        Err(AccountError::NotSupported)
+    }
     /// Ask for the code a registration needs. Only works when the server has
     /// the registration verification switched on.
     fn request_email_code(
@@ -194,7 +369,14 @@ pub trait AccountService: Send + Sync + 'static {
     /// Ask for a password reset code. The server answers the same way whether
     /// or not the address has an account, on purpose.
     fn request_password_code(&self, email: &str) -> Result<CodeSent, AccountError>;
-    fn reset_password(&self, email: &str, code: &str, password: &str) -> Result<(), AccountError>;
+    fn reset_password(
+        &self,
+        email: &str,
+        code: &str,
+        password: &str,
+        sync_key: Option<&SyncKeyUpload>,
+        confirm_clear: bool,
+    ) -> Result<(), AccountError>;
     /// 改密码 with the current password. The server ends every session,
     /// this one included.
     fn change_password(
@@ -202,7 +384,20 @@ pub trait AccountService: Send + Sync + 'static {
         _token: &str,
         _current_password: &str,
         _new_password: &str,
+        _sync_key: Option<&SyncKeyUpload>,
     ) -> Result<(), AccountError> {
+        Err(AccountError::NotSupported)
+    }
+    /// `PUT /api/v1/me/sync-key`: create, rewrap, or rotate recovery wrap.
+    fn put_sync_key(
+        &self,
+        _token: &str,
+        _request: &SyncKeyRequest,
+    ) -> Result<SyncKey, AccountError> {
+        Err(AccountError::NotSupported)
+    }
+    /// `POST /api/v1/me/sync-state`: report `"needs_rewrap"` or `""`.
+    fn report_sync_state(&self, _token: &str, _state: &str) -> Result<(), AccountError> {
         Err(AccountError::NotSupported)
     }
     /// Ask for the code a change of e-mail needs. It goes to the new
@@ -245,6 +440,9 @@ pub trait AccountService: Send + Sync + 'static {
     fn fetch_avatar(&self, _url: &str) -> Result<Vec<u8>, AccountError> {
         Err(AccountError::NotSupported)
     }
+    fn list_documents(&self, _token: &str) -> Result<Vec<ListedDocument>, AccountError> {
+        Err(AccountError::NotSupported)
+    }
     fn upload_document(
         &self,
         token: &str,
@@ -252,13 +450,25 @@ pub trait AccountService: Send + Sync + 'static {
         body: Vec<u8>,
         sha256: &str,
         base_version: Option<i64>,
+        crypto: u8,
     ) -> Result<DocumentReply, UploadError>;
     fn download_document(
         &self,
         token: &str,
         kind: SyncKind,
         version: i64,
-    ) -> Result<Vec<u8>, AccountError>;
+    ) -> Result<DownloadedDocument, AccountError>;
+    fn delete_document_version(
+        &self,
+        _token: &str,
+        _kind: SyncKind,
+        _version: i64,
+    ) -> Result<(), AccountError> {
+        Err(AccountError::NotSupported)
+    }
+    fn clear_legacy_documents(&self, _token: &str) -> Result<(), AccountError> {
+        Err(AccountError::NotSupported)
+    }
 }
 
 pub type SharedAccountService = Arc<dyn AccountService>;
@@ -317,6 +527,21 @@ fn network_error(error: reqwest::Error) -> AccountError {
     AccountError::Network(error.to_string())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_server_sync_key<'de, D>(deserializer: D) -> Result<ServerSyncKey, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<SyncKey>::deserialize(deserializer)?;
+    Ok(match value {
+        None => ServerSyncKey::Unset,
+        Some(key) => ServerSyncKey::Set(key),
+    })
+}
+
 #[derive(Deserialize)]
 struct MeBody {
     #[serde(default)]
@@ -339,6 +564,14 @@ struct MeBody {
     sync_salt: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default, deserialize_with = "deserialize_server_sync_key")]
+    sync_key: ServerSyncKey,
+    #[serde(default)]
+    dek_state: String,
+    #[serde(default = "default_true")]
+    sync_enabled: bool,
+    #[serde(default = "default_true")]
+    allow_self_reset: bool,
 }
 
 impl From<MeBody> for MeReply {
@@ -354,6 +587,10 @@ impl From<MeBody> for MeReply {
             used_bytes: body.used_bytes.max(0) as u64,
             sync_salt: body.sync_salt,
             created_at: body.created_at,
+            sync_key: body.sync_key,
+            dek_state: body.dek_state,
+            sync_enabled: body.sync_enabled,
+            allow_self_reset: body.allow_self_reset,
         }
     }
 }
@@ -416,6 +653,10 @@ fn code_of(body: &Value) -> String {
 
 fn document_of(value: &Value) -> Option<DocumentReply> {
     let version = value.get("version").and_then(Value::as_i64)?;
+    let crypto = value
+        .get("crypto")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok());
     Some(DocumentReply {
         version,
         size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
@@ -429,6 +670,42 @@ fn document_of(value: &Value) -> Option<DocumentReply> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        crypto,
+    })
+}
+
+fn listed_document_of(value: &Value) -> Result<ListedDocument, AccountError> {
+    let kind_str = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AccountError::Decode("missing document kind".into()))?;
+    let kind = SyncKind::parse(kind_str)
+        .ok_or_else(|| AccountError::Decode(format!("unknown document kind: {kind_str}")))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AccountError::Decode("missing document version".into()))?;
+    let crypto = value
+        .get("crypto")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&c| c == 1 || c == 2)
+        .ok_or_else(|| AccountError::Decode("missing or invalid document crypto".into()))?;
+    Ok(ListedDocument {
+        kind,
+        version,
+        size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+        sha256: value
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        crypto,
+        created_at: value
+            .get("created_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -436,12 +713,8 @@ fn error_from(status: reqwest::StatusCode, body: &str) -> AccountError {
     let value = error_body(body);
     let message = message_of(&value);
     let code = code_of(&value);
-    // The e-mail flows have their own words for each failure; the form says
-    // which of them happened instead of one flat "failed".
+    // The e-mail flows and DEK sync-key flows have their own typed error codes.
     match code.as_str() {
-        // With the switch on, a registration sent without an address is
-        // stopped before the code: same answer for the client, which then
-        // asks for both.
         "email_required" | "email_verification_required" => {
             return AccountError::EmailVerificationRequired;
         }
@@ -455,6 +728,21 @@ fn error_from(status: reqwest::StatusCode, body: &str) -> AccountError {
         "email_unreachable" | "email_auth_failed" | "email_rejected" => {
             return AccountError::EmailSendFailed;
         }
+        "recovery_required" => return AccountError::RecoveryRequired,
+        "sync_key_required" => return AccountError::SyncKeyRequired,
+        "reauth_failed" => return AccountError::ReauthFailed,
+        "recovery_immutable" => return AccountError::RecoveryImmutable,
+        "sync_key_not_applicable" => return AccountError::SyncKeyNotApplicable,
+        "clear_confirmation_required" => return AccountError::ClearConfirmationRequired,
+        "sync_key_conflict" => {
+            let winner = value
+                .get("sync_key")
+                .and_then(|sk| serde_json::from_value::<SyncKey>(sk.clone()).ok());
+            return AccountError::SyncKeyConflict(Box::new(winner));
+        }
+        "crypto_upgrade_required" => return AccountError::CryptoUpgradeRequired,
+        "sync_key_rate_limited" => return AccountError::SyncKeyRateLimited,
+        "sync_state_rate_limited" => return AccountError::SyncStateRateLimited,
         _ => {}
     }
     match status.as_u16() {
@@ -548,6 +836,7 @@ impl AccountService for HttpAccountService {
         email: Option<&str>,
         phone: Option<&str>,
         verification_code: Option<&str>,
+        sync_key: Option<&SyncKeyUpload>,
     ) -> Result<RegisterReply, AccountError> {
         let email = email.map(str::trim).filter(|email| !email.is_empty());
         let phone = phone.map(str::trim).filter(|phone| !phone.is_empty());
@@ -564,6 +853,11 @@ impl AccountService for HttpAccountService {
             }
             if let Some(code) = verification_code {
                 payload["verification_code"] = code.into();
+            }
+            if let Some(sync_key) = sync_key
+                && let Ok(value) = serde_json::to_value(sync_key)
+            {
+                payload["sync_key"] = value;
             }
             self.call(
                 self.client
@@ -592,6 +886,15 @@ impl AccountService for HttpAccountService {
             return Err(error_from(status, &body));
         }
         Err(error_from(status, &body))
+    }
+
+    fn refresh(&self, token: &str) -> Result<AuthReply, AccountError> {
+        let request = self.authorized(reqwest::Method::POST, "/api/v1/auth/refresh", token);
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        auth_from(&body)
     }
 
     fn request_email_code(
@@ -627,12 +930,27 @@ impl AccountService for HttpAccountService {
         code_sent(&body)
     }
 
-    fn reset_password(&self, email: &str, code: &str, password: &str) -> Result<(), AccountError> {
-        let payload = serde_json::json!({
+    fn reset_password(
+        &self,
+        email: &str,
+        code: &str,
+        password: &str,
+        sync_key: Option<&SyncKeyUpload>,
+        confirm_clear: bool,
+    ) -> Result<(), AccountError> {
+        let mut payload = serde_json::json!({
             "email": email.trim(),
             "code": code.trim(),
             "password": password,
         });
+        if let Some(sync_key) = sync_key
+            && let Ok(value) = serde_json::to_value(sync_key)
+        {
+            payload["sync_key"] = value;
+        }
+        if confirm_clear {
+            payload["confirm_clear"] = Value::Bool(true);
+        }
         let (status, body) = self.call(
             self.client
                 .post(self.url("/api/v1/auth/password/reset"))
@@ -659,14 +977,75 @@ impl AccountService for HttpAccountService {
         token: &str,
         current_password: &str,
         new_password: &str,
+        sync_key: Option<&SyncKeyUpload>,
     ) -> Result<(), AccountError> {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "current_password": current_password,
             "new_password": new_password,
         });
+        if let Some(sync_key) = sync_key
+            && let Ok(value) = serde_json::to_value(sync_key)
+        {
+            payload["sync_key"] = value;
+        }
         let request = self
             .authorized(reqwest::Method::PUT, "/api/v1/me/password", token)
             .json(&payload);
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        Ok(())
+    }
+
+    fn put_sync_key(&self, token: &str, req: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+        let payload = match req {
+            SyncKeyRequest::Create {
+                expect_dek_version,
+                sync_key,
+            } => serde_json::json!({
+                "mode": "create",
+                "expect_dek_version": expect_dek_version,
+                "sync_key": sync_key,
+            }),
+            SyncKeyRequest::Rewrap {
+                expect_dek_version,
+                current_password,
+                via,
+                sync_key,
+            } => serde_json::json!({
+                "mode": "rewrap",
+                "expect_dek_version": expect_dek_version,
+                "current_password": current_password.as_str(),
+                "via": via.as_str(),
+                "sync_key": sync_key,
+            }),
+            SyncKeyRequest::RotateRecovery {
+                current_password,
+                recovery,
+            } => serde_json::json!({
+                "mode": "rotate_recovery",
+                "current_password": current_password.as_str(),
+                "recovery": recovery,
+            }),
+        };
+        let request = self
+            .authorized(reqwest::Method::PUT, "/api/v1/me/sync-key", token)
+            .json(&payload);
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        let value: Value = decode(&body)?;
+        let key_value = value.get("sync_key").unwrap_or(&value);
+        serde_json::from_value(key_value.clone())
+            .map_err(|error| AccountError::Decode(error.to_string()))
+    }
+
+    fn report_sync_state(&self, token: &str, state: &str) -> Result<(), AccountError> {
+        let request = self
+            .authorized(reqwest::Method::POST, "/api/v1/me/sync-state", token)
+            .json(&serde_json::json!({ "state": state }));
         let (status, body) = self.call(request)?;
         if !status.is_success() {
             return Err(error_from(status, &body));
@@ -776,6 +1155,20 @@ impl AccountService for HttpAccountService {
         Ok(bytes.to_vec())
     }
 
+    fn list_documents(&self, token: &str) -> Result<Vec<ListedDocument>, AccountError> {
+        let request = self.authorized(reqwest::Method::GET, "/api/v1/sync/documents", token);
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        let value: Value = decode(&body)?;
+        let items = value
+            .as_array()
+            .or_else(|| value.get("documents").and_then(Value::as_array))
+            .ok_or_else(|| AccountError::Decode("expected documents array".into()))?;
+        items.iter().map(listed_document_of).collect()
+    }
+
     fn upload_document(
         &self,
         token: &str,
@@ -783,11 +1176,13 @@ impl AccountService for HttpAccountService {
         body: Vec<u8>,
         sha256: &str,
         base_version: Option<i64>,
+        crypto: u8,
     ) -> Result<DocumentReply, UploadError> {
         let path = format!("/api/v1/sync/documents/{}", kind.as_str());
         let mut request = self
             .authorized(reqwest::Method::PUT, &path, token)
             .header("X-Snapshot-Sha256", sha256)
+            .header("X-Doc-Crypto", crypto.to_string())
             .body(body);
         if let Some(version) = base_version {
             request = request.header("X-Base-Version", version.to_string());
@@ -801,6 +1196,9 @@ impl AccountService for HttpAccountService {
         }
         if status == reqwest::StatusCode::CONFLICT {
             let value = error_body(&text);
+            if code_of(&value) == "crypto_upgrade_required" {
+                return Err(UploadError::Other(AccountError::CryptoUpgradeRequired));
+            }
             // A 409 with `latest: null` is how a probe for "is anything up
             // there?" comes back when the cloud has no document yet.
             let latest = value.get("latest").and_then(document_of);
@@ -825,16 +1223,56 @@ impl AccountService for HttpAccountService {
         token: &str,
         kind: SyncKind,
         version: i64,
-    ) -> Result<Vec<u8>, AccountError> {
+    ) -> Result<DownloadedDocument, AccountError> {
         let path = format!("/api/v1/sync/documents/{}/{version}", kind.as_str());
         let request = self.authorized(reqwest::Method::GET, &path, token);
         let response = request.send().map_err(network_error)?;
         let status = response.status();
+        let crypto_header = response
+            .headers()
+            .get("x-doc-crypto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|&c| c == 1 || c == 2);
         let bytes = response.bytes().map_err(network_error)?;
         if !status.is_success() {
             return Err(error_from(status, &String::from_utf8_lossy(&bytes)));
         }
-        Ok(bytes.to_vec())
+        let crypto = crypto_header.ok_or(AccountError::MissingCryptoHeader)?;
+        Ok(DownloadedDocument {
+            bytes: bytes.to_vec(),
+            crypto,
+        })
+    }
+
+    fn delete_document_version(
+        &self,
+        token: &str,
+        kind: SyncKind,
+        version: i64,
+    ) -> Result<(), AccountError> {
+        let path = format!("/api/v1/sync/documents/{}/{version}", kind.as_str());
+        let request = self.authorized(reqwest::Method::DELETE, &path, token);
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        Ok(())
+    }
+
+    fn clear_legacy_documents(&self, token: &str) -> Result<(), AccountError> {
+        let request = self
+            .authorized(
+                reqwest::Method::DELETE,
+                "/api/v1/sync/documents?crypto=1",
+                token,
+            )
+            .json(&serde_json::json!({ "confirm": true }));
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        Ok(())
     }
 }
 
@@ -931,5 +1369,129 @@ mod tests {
         // once.
         let sent = code_sent("{}").unwrap();
         assert_eq!((sent.expires_in, sent.resend_after), (600, 60));
+    }
+
+    #[test]
+    fn sync_key_tri_state_parses_missing_null_and_object() {
+        use super::{MeBody, MeReply, RecoveryKeyData, ServerSyncKey, SyncKey};
+
+        // 1. Key absent -> Unsupported (legacy server).
+        let legacy: MeReply = serde_json::from_str::<MeBody>(r#"{"username":"alice"}"#)
+            .unwrap()
+            .into();
+        assert_eq!(legacy.sync_key, ServerSyncKey::Unsupported);
+        assert!(legacy.sync_enabled);
+        assert!(legacy.allow_self_reset);
+
+        // 2. Key explicitly null -> Unset (new server, dek_version=0).
+        let unset: MeReply =
+            serde_json::from_str::<MeBody>(r#"{"username":"alice","sync_key":null}"#)
+                .unwrap()
+                .into();
+        assert_eq!(unset.sync_key, ServerSyncKey::Unset);
+
+        // 3. Key is an object -> Set (new server, dek_version=1).
+        let set: MeReply = serde_json::from_str::<MeBody>(
+            r#"{
+                "username":"alice",
+                "sync_enabled":false,
+                "dek_state":"needs_rewrap",
+                "sync_key":{
+                    "version":1,
+                    "ciphertext":"ct-dek",
+                    "salt":"salt-dek",
+                    "recovery":{"ciphertext":"ct-rec","salt":"salt-rec"},
+                    "set_at":"2026-11-27T10:00:00Z"
+                }
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert!(!set.sync_enabled);
+        assert_eq!(set.dek_state, "needs_rewrap");
+        assert_eq!(
+            set.sync_key,
+            ServerSyncKey::Set(SyncKey {
+                version: 1,
+                ciphertext: "ct-dek".into(),
+                salt: "salt-dek".into(),
+                recovery: Some(RecoveryKeyData {
+                    ciphertext: "ct-rec".into(),
+                    salt: "salt-rec".into(),
+                }),
+                set_at: "2026-11-27T10:00:00Z".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn sync_key_error_codes_and_conflict_winner_parse() {
+        let conflict = reqwest::StatusCode::CONFLICT;
+        assert_eq!(
+            error_from(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":"recovery_required"}"#
+            ),
+            AccountError::RecoveryRequired
+        );
+        assert_eq!(
+            error_from(
+                reqwest::StatusCode::UNAUTHORIZED,
+                r#"{"error":"reauth_failed"}"#
+            ),
+            AccountError::ReauthFailed
+        );
+        assert_eq!(
+            error_from(conflict, r#"{"error":"recovery_immutable"}"#),
+            AccountError::RecoveryImmutable
+        );
+        assert_eq!(
+            error_from(conflict, r#"{"error":"clear_confirmation_required"}"#),
+            AccountError::ClearConfirmationRequired
+        );
+        assert_eq!(
+            error_from(conflict, r#"{"error":"crypto_upgrade_required"}"#),
+            AccountError::CryptoUpgradeRequired
+        );
+        assert_eq!(
+            error_from(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"sync_key_rate_limited"}"#
+            ),
+            AccountError::SyncKeyRateLimited
+        );
+        let winner_err = error_from(
+            conflict,
+            r#"{"error":"sync_key_conflict","sync_key":{"version":1,"ciphertext":"w-ct","salt":"w-s","recovery":null,"set_at":"2026-11-27T10:00:00Z"}}"#,
+        );
+        match winner_err {
+            AccountError::SyncKeyConflict(winner) => {
+                assert_eq!(winner.as_ref().as_ref().unwrap().ciphertext, "w-ct");
+            }
+            other => panic!("expected SyncKeyConflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn listed_document_requires_valid_crypto_field() {
+        let valid = serde_json::json!({
+            "kind": "hosts",
+            "version": 4,
+            "size": 128,
+            "sha256": "abc",
+            "crypto": 2,
+            "created_at": "2026-11-27T10:00:00Z"
+        });
+        let doc = super::listed_document_of(&valid).unwrap();
+        assert_eq!(doc.crypto, 2);
+        assert_eq!(doc.version, 4);
+
+        let missing_crypto = serde_json::json!({
+            "kind": "hosts",
+            "version": 4,
+            "size": 128,
+            "sha256": "abc"
+        });
+        assert!(super::listed_document_of(&missing_crypto).is_err());
     }
 }

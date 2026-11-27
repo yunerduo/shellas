@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
     form::{Field, Form},
     h_flex,
@@ -21,11 +22,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
+use super::cloud_sync::check_recovery_code;
 use super::describe::{
     account_error, change_email_error, change_password_error, code_error, code_problem,
-    email_problem, new_password_problem, reset_error,
+    email_problem, new_password_problem, recovery_code_problem, recovery_unlock_error, reset_error,
 };
-use super::model::{check_code, check_new_password, check_required_email};
+use super::model::{check_code, check_new_password, check_required_email, is_weak_password};
 use super::service::{AccountError, CodeSent};
 use super::store::AccountStore;
 use crate::i18n::t;
@@ -67,6 +69,8 @@ struct ChangePasswordForm {
     new: Entity<InputState>,
     repeat: Entity<InputState>,
     code: Entity<InputState>,
+    recovery_code: Entity<InputState>,
+    confirm_clear: bool,
     code_sent: bool,
     sending: bool,
     working: bool,
@@ -86,6 +90,9 @@ impl ChangePasswordForm {
         let new = cx.new(|cx| InputState::new(window, cx).masked(true));
         let repeat = cx.new(|cx| InputState::new(window, cx).masked(true));
         let code = cx.new(|cx| InputState::new(window, cx));
+        let recovery_code = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("account.recover_code.code_placeholder"))
+        });
         Self {
             account,
             mode: PasswordMode::Current,
@@ -94,6 +101,8 @@ impl ChangePasswordForm {
             new,
             repeat,
             code,
+            recovery_code,
+            confirm_clear: false,
             code_sent: false,
             sending: false,
             working: false,
@@ -213,6 +222,25 @@ impl ChangePasswordForm {
         .detach();
     }
 
+    fn unlock_with_recovery(&mut self, cx: &mut Context<Self>) {
+        let raw = self.recovery_code.read(cx).value().to_string();
+        let result = self.account.update(cx, |account, cx| {
+            account.unlock_with_recovery_code(&raw, cx)
+        });
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.confirm_clear = false;
+                self.notice = Some(t!("account.forgot.recovery_unlocked"));
+            }
+            Err(err) => {
+                self.notice = None;
+                self.error = Some(recovery_unlock_error(err));
+            }
+        }
+        cx.notify();
+    }
+
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.working() {
             return false;
@@ -256,10 +284,28 @@ impl ChangePasswordForm {
                     cx.notify();
                     return false;
                 }
+                let sync_key = match self
+                    .account
+                    .read(cx)
+                    .prepare_change_password_sync_key(current.as_str(), new.as_str())
+                {
+                    Ok(key) => key,
+                    Err(error) => {
+                        self.working = false;
+                        self.error = Some(change_password_error(&error));
+                        cx.notify();
+                        return false;
+                    }
+                };
                 cx.spawn_in(window, async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            service.change_password(token.as_str(), current.as_str(), new.as_str())
+                            service.change_password(
+                                token.as_str(),
+                                current.as_str(),
+                                new.as_str(),
+                                sync_key.as_ref(),
+                            )
                         })
                         .await;
                     this.update_in(cx, |form, window, cx| form.apply_change(result, window, cx))
@@ -281,11 +327,31 @@ impl ChangePasswordForm {
                     cx.notify();
                     return false;
                 }
+                let has_dek = self.account.read(cx).has_dek();
+                let (sync_key, confirm_clear) = if has_dek {
+                    match self.account.read(cx).prepare_reset_sync_key(new.as_str()) {
+                        Ok(key) => (key, false),
+                        Err(error) => {
+                            self.working = false;
+                            self.error = Some(reset_error(&error));
+                            cx.notify();
+                            return false;
+                        }
+                    }
+                } else {
+                    (None, self.confirm_clear)
+                };
                 let email = self.email.clone();
                 cx.spawn_in(window, async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            service.reset_password(&email, code.trim(), new.as_str())
+                            service.reset_password(
+                                &email,
+                                code.trim(),
+                                new.as_str(),
+                                sync_key.as_ref(),
+                                confirm_clear,
+                            )
                         })
                         .await;
                     this.update_in(cx, |form, window, cx| form.apply_change(result, window, cx))
@@ -336,6 +402,19 @@ impl Render for ChangePasswordForm {
             t!("account.change_password.description_current")
         } else {
             t!("account.change_password.description_email")
+        };
+        let new_text = self.new.read(cx).value().to_string();
+        let show_weak_hint = !new_text.is_empty() && is_weak_password(&new_text);
+        let has_dek = self.account.read(cx).has_dek();
+        let email_needs_recovery = !current_mode && !has_dek;
+        let recovery_text = self.recovery_code.read(cx).value().to_string();
+        let recovery_checksum_hint = if email_needs_recovery && !recovery_text.trim().is_empty() {
+            match check_recovery_code(&recovery_text) {
+                Ok(_) => Some((t!("account.recovery.problem.valid"), theme.success)),
+                Err(problem) => Some((recovery_code_problem(problem), theme.warning)),
+            }
+        } else {
+            None
         };
         let mut fields = Form::new();
         if current_mode {
@@ -411,6 +490,36 @@ impl Render for ChangePasswordForm {
                             .disabled(working),
                     ),
             );
+        if email_needs_recovery {
+            let unlock_form = form.clone();
+            fields = fields.child(
+                Field::new()
+                    .label(t!("account.forgot.recovery_code"))
+                    .description(t!("account.forgot.recovery_hint"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.recovery_code)
+                                        .id("account-password-recovery-code")
+                                        .disabled(working),
+                                ),
+                            )
+                            .child(
+                                Button::new("account-password-recovery-unlock")
+                                    .outline()
+                                    .label(t!("account.forgot.recovery_unlock"))
+                                    .disabled(working)
+                                    .on_click(move |_, _, cx| {
+                                        unlock_form
+                                            .update(cx, |form, cx| form.unlock_with_recovery(cx));
+                                    }),
+                            ),
+                    ),
+            );
+        }
 
         v_flex()
             .w_full()
@@ -444,6 +553,40 @@ impl Render for ChangePasswordForm {
                     .child(description),
             )
             .child(fields)
+            .when(show_weak_hint, |view| {
+                view.child(message_block(
+                    "account-password-weak-hint",
+                    t!("account.form.password.weak_hint"),
+                    theme.warning,
+                    theme.radius,
+                ))
+            })
+            .when_some(recovery_checksum_hint, |view, (text, tone)| {
+                view.child(
+                    div()
+                        .id("account-password-recovery-hint")
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(tone)
+                        .whitespace_normal()
+                        .child(text),
+                )
+            })
+            .when(email_needs_recovery, |view| {
+                view.child(
+                    Checkbox::new("account-password-confirm-clear")
+                        .label(t!("account.forgot.clear_confirm"))
+                        .checked(self.confirm_clear)
+                        .disabled(working)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.confirm_clear = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(self.notice.clone(), |view, notice| {
                 view.child(message_block(
                     "account-password-notice",

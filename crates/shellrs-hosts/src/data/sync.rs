@@ -677,8 +677,7 @@ impl HostData {
             SecretRef::Temporary { .. }
             | SecretRef::SyncKeyring
             | SecretRef::SyncLogin
-            | SecretRef::AccountToken
-            | SecretRef::AccountSyncPassword => Vec::new(),
+            | SecretRef::AccountToken => Vec::new(),
         };
         for (kind, id) in keys {
             self.stamp_secret(kind, id);

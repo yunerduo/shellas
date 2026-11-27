@@ -82,16 +82,25 @@ pub struct AccountProfile {
     /// is still honoured when present, but current builds no longer write
     /// it: the settings document carries the default selection.
     pub cloud_sections: Option<Vec<ConfigSection>>,
-    /// Whether the cloud sync password is kept in the keychain. Off by
-    /// default: it stays in memory for the session only.
-    pub remember_sync_password: bool,
     pub settings_version: Option<i64>,
     pub hosts_version: Option<i64>,
     pub last_sync_at: Option<String>,
-    /// The account's password changed, and with it the key the cloud copies
-    /// were sealed with. Nothing in the cloud can be opened until this
-    /// computer uploads again; see `finish_password_change`.
-    pub sync_stale: bool,
+    /// Whether the server has a DEK configured (`dek_version == 1`).
+    pub sync_key_configured: bool,
+    /// When the DEK was first set on the server.
+    pub sync_key_set_at: Option<String>,
+    /// Whether the server's `sync_key` has a recovery wrap.
+    pub has_recovery: bool,
+    /// Highest server document version ever observed on this computer, used
+    /// to detect server rollbacks or unexpected resets.
+    pub last_seen_settings_version: Option<i64>,
+    pub last_seen_hosts_version: Option<i64>,
+    /// Consecutive failed local recovery-code attempts (persisted across
+    /// restarts for 5-attempt / 5-minute lockout).
+    pub recovery_failed_attempts: u32,
+    /// Unix timestamp (seconds) until which local recovery-code attempts are
+    /// locked.
+    pub recovery_locked_until: Option<i64>,
 }
 
 impl Default for AccountProfile {
@@ -115,11 +124,16 @@ impl Default for AccountProfile {
             auto_sync: AutoSync::default(),
             cloud_config: true,
             cloud_sections: None,
-            remember_sync_password: false,
             settings_version: None,
             hosts_version: None,
             last_sync_at: None,
-            sync_stale: false,
+            sync_key_configured: false,
+            sync_key_set_at: None,
+            has_recovery: false,
+            last_seen_settings_version: None,
+            last_seen_hosts_version: None,
+            recovery_failed_attempts: 0,
+            recovery_locked_until: None,
         }
     }
 }
@@ -223,17 +237,26 @@ impl AccountProfile {
                         .filter_map(ConfigSection::from_key)
                         .collect()
                 }),
-            remember_sync_password: object
-                .get("remember_sync_password")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
             settings_version: version("settings_version"),
             hosts_version: version("hosts_version"),
             last_sync_at: optional_string("last_sync_at"),
-            sync_stale: object
-                .get("sync_stale")
+            sync_key_configured: object
+                .get("sync_key_configured")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            sync_key_set_at: optional_string("sync_key_set_at"),
+            has_recovery: object
+                .get("has_recovery")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            last_seen_settings_version: version("last_seen_settings_version"),
+            last_seen_hosts_version: version("last_seen_hosts_version"),
+            recovery_failed_attempts: object
+                .get("recovery_failed_attempts")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+            recovery_locked_until: version("recovery_locked_until"),
         }
     }
 
@@ -267,10 +290,6 @@ impl AccountProfile {
                 ),
             );
         }
-        object.insert(
-            "remember_sync_password".into(),
-            self.remember_sync_password.into(),
-        );
         if let Some(version) = self.settings_version {
             object.insert("settings_version".into(), version.into());
         }
@@ -280,7 +299,29 @@ impl AccountProfile {
         if let Some(at) = &self.last_sync_at {
             object.insert("last_sync_at".into(), at.clone().into());
         }
-        object.insert("sync_stale".into(), self.sync_stale.into());
+        object.insert(
+            "sync_key_configured".into(),
+            self.sync_key_configured.into(),
+        );
+        if let Some(at) = &self.sync_key_set_at {
+            object.insert("sync_key_set_at".into(), at.clone().into());
+        }
+        object.insert("has_recovery".into(), self.has_recovery.into());
+        if let Some(version) = self.last_seen_settings_version {
+            object.insert("last_seen_settings_version".into(), version.into());
+        }
+        if let Some(version) = self.last_seen_hosts_version {
+            object.insert("last_seen_hosts_version".into(), version.into());
+        }
+        if self.recovery_failed_attempts > 0 {
+            object.insert(
+                "recovery_failed_attempts".into(),
+                self.recovery_failed_attempts.into(),
+            );
+        }
+        if let Some(until) = self.recovery_locked_until {
+            object.insert("recovery_locked_until".into(), until.into());
+        }
         Value::Object(object).to_string()
     }
 
@@ -319,6 +360,35 @@ pub enum AccountNotice {
     Unreachable,
 }
 
+/// Client-side cloud sync key state machine (client design §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudSyncStatus {
+    /// Not signed in.
+    #[default]
+    SignedOut,
+    /// Server administrator disabled cloud sync for this account.
+    DisabledByAdmin,
+    /// Legacy server (`sync_key` key absent from JSON); keeps `crypto=1` path.
+    LegacyServer,
+    /// New server, `sync_key` is `null` (not configured yet).
+    Unset,
+    /// New server, `sync_key` became `null` after previously being configured
+    /// (e.g. reset with clear).
+    DataCleared,
+    /// DEK is configured and unlocked in memory / keychain.
+    Unlocked,
+    /// DEK is configured on server, but not available locally (e.g. restart
+    /// without keychain). Prompt to sign in again rather than a sync password.
+    LockedNeedsRelogin,
+    /// Legacy `crypto=1` documents exist on server; one-time migration or
+    /// discard & rebuild is needed.
+    MigrationRequired,
+    /// DEK wrap mismatch (`sync_key` could not be unwrapped with login
+    /// password, or server reported `dek_state == "needs_rewrap"`). Local
+    /// `crypto=2` uploads are blocked until recovered or rebuilt.
+    NeedsRewrap,
+}
+
 /// What the sidebar button, the popover and the account page need, as a
 /// plain snapshot: render callbacks never read the store itself.
 #[derive(Clone, Debug, Default)]
@@ -343,15 +413,20 @@ pub struct AccountSnapshot {
     pub cloud_config: bool,
     /// The groups of 应用设置 the cloud settings document carries.
     pub cloud_sections: BTreeSet<ConfigSection>,
-    pub remember_sync_password: bool,
     pub quota_bytes: u64,
     pub used_bytes: u64,
     pub settings_version: Option<i64>,
     pub hosts_version: Option<i64>,
     pub last_sync_at: Option<String>,
-    /// The cloud copies were sealed with an older password; re-uploading is
-    /// the only way back. Shown in 设置 › 账号 › 云同步.
-    pub sync_stale: bool,
+    pub cloud_sync_status: CloudSyncStatus,
+    pub sync_enabled: bool,
+    pub allow_self_reset: bool,
+    pub has_recovery: bool,
+    pub sync_key_set_at: Option<String>,
+    pub dek_unlocked: bool,
+    pub keychain_available: bool,
+    pub last_sync_error: Option<String>,
+    pub rollback_detected: bool,
     pub notice: Option<AccountNotice>,
 }
 
@@ -447,6 +522,31 @@ pub fn check_new_password(password: &str) -> Result<(), PasswordProblem> {
     Ok(())
 }
 
+/// Advisory weak-password check for registration and password change (threat
+/// model §1.1): the server holds `dek_ciphertext`, so a short or low-diversity
+/// login password is vulnerable to offline Argon2id guessing if the database
+/// leaks. Returns `true` when the password should show a gentle strength
+/// warning (< 12 chars or fewer than 3 character classes).
+pub fn is_weak_password(password: &str) -> bool {
+    let length = password.chars().count();
+    if length < 12 {
+        return true;
+    }
+    let (mut lower, mut upper, mut digit, mut symbol) = (false, false, false, false);
+    for ch in password.chars() {
+        if ch.is_ascii_lowercase() {
+            lower = true;
+        } else if ch.is_ascii_uppercase() {
+            upper = true;
+        } else if ch.is_ascii_digit() {
+            digit = true;
+        } else {
+            symbol = true;
+        }
+    }
+    (lower as usize + upper as usize + digit as usize + symbol as usize) < 3
+}
+
 /// The e-mail is optional; a filled one has to look like an address.
 pub fn check_email(email: &str) -> Result<(), EmailProblem> {
     let email = email.trim();
@@ -540,13 +640,27 @@ mod tests {
             auto_sync: AutoSync::Merge,
             cloud_config: false,
             cloud_sections: None,
-            remember_sync_password: true,
             settings_version: Some(3),
             hosts_version: None,
             last_sync_at: Some("2026-01-02T03:04:05Z".into()),
-            sync_stale: true,
+            sync_key_configured: true,
+            sync_key_set_at: Some("2026-11-27T10:00:00Z".into()),
+            has_recovery: true,
+            last_seen_settings_version: Some(5),
+            last_seen_hosts_version: Some(9),
+            recovery_failed_attempts: 2,
+            recovery_locked_until: Some(1_800_000_000),
         };
         assert_eq!(AccountProfile::from_json(&profile.to_json()), profile);
+    }
+
+    #[test]
+    fn weak_password_check_flags_short_or_low_diversity_passwords() {
+        assert!(super::is_weak_password("abc12345"));
+        assert!(super::is_weak_password("abcdefghijkl"));
+        assert!(super::is_weak_password("abcdef123456"));
+        assert!(!super::is_weak_password("Abcdef123456"));
+        assert!(!super::is_weak_password("correct-horse-99"));
     }
 
     #[test]

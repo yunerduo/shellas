@@ -19,29 +19,38 @@ mod security_dialog;
 mod service;
 mod settings_page;
 mod store;
+mod sync_key_dialogs;
 
 pub use avatar_crop::open_avatar_crop_dialog;
 pub use describe::{
     account_error, auto_sync_label, email_problem, login_password_problem, new_password_problem,
-    upload_error, username_problem,
+    recovery_code_problem, recovery_unlock_error, upload_error, username_problem,
 };
 pub use login_dialog::{LoginMode, open_login_dialog};
 pub use model::{
-    AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync, EmailProblem,
-    PasswordProblem, UsernameProblem, check_email, check_login_password, check_new_password,
-    check_username,
+    AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync, CloudSyncStatus,
+    EmailProblem, PasswordProblem, UsernameProblem, check_email, check_login_password,
+    check_new_password, check_username, is_weak_password,
 };
 pub use popover::account_popover;
 pub use security_dialog::{open_change_email_dialog, open_change_password_dialog};
 /// The service's root, for the built-in AI trial's two endpoints.
 pub(crate) use service::API_BASE;
 pub use service::{
-    AccountError, AccountService, AuthReply, DocumentReply, HttpAccountService, MeReply,
-    ProfileReply, Quota, SharedAccountService, SyncKind, UploadError,
+    AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+    HttpAccountService, ListedDocument, MeReply, ProfileReply, Quota, RecoveryKeyData,
+    RegisterReply, RewrapVia, ServerSyncKey, SharedAccountService, SyncKey, SyncKeyRequest,
+    SyncKeyUpload, SyncKind, UploadError,
 };
-pub use settings_page::{account_groups, open_nickname_dialog, open_sync_password_dialog};
+pub use settings_page::{account_groups, open_nickname_dialog};
 pub use store::{
-    AccountEvent, AccountStore, CloudDecision, CloudSide, ProfileChange, UploadOutcome,
+    AccountEvent, AccountStore, CloudDecision, CloudSide, ProfileChange, RecoveryUnlockError,
+    SyncKeyOp, UploadOutcome,
+};
+pub use sync_key_dialogs::{
+    RollbackNotice, open_create_sync_key_dialog, open_discard_and_rebuild_dialog,
+    open_migrate_dialog, open_recover_with_code_dialog, open_recovery_code_dialog,
+    open_rollback_confirm_dialog, open_rotate_recovery_dialog,
 };
 
 /// A byte count as 「1.2 MB」, for the quota notice.
