@@ -28,9 +28,10 @@ use super::manifest::{Offer, Release};
 use super::verify::{Opened, TrustedKeys, open, verify_file};
 use crate::i18n::t;
 
-/// When the one look of each start happens: a while after start so it does
-/// not compete with the window coming up.
-const FIRST_CHECK: Duration = Duration::from_secs(30);
+/// When the one look of each start happens: a few seconds after start, long
+/// enough for the window to come up and short enough that the answer is
+/// there while the person is still looking at the app.
+const FIRST_CHECK: Duration = Duration::from_secs(5);
 /// How often a running job's events are collected.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// A restart that has not ended ShellRS after this long has failed.

@@ -582,7 +582,7 @@ Packages are on [GitHub Releases](https://github.com/yunerduo/shellas/releases):
 | Windows x64 portable | Zip; unzip it into any folder you can write to and run it, with its data in the `data` folder beside it (see “Windows portable” below) | Yes |
 | Linux x64 | AppImage | Yes |
 
-ShellAs checks for a new version once, 30 seconds after each start. When there is one, a dialog opens with the version number and what changed; whether to download it is your decision, and nothing is downloaded unless you ask. A button stays at the top right of the title bar meanwhile. Once downloaded and verified, that button becomes “Restart to update”, which switches to the new version and reopens. Restarting closes open connections and stops transfers (keeping their progress for resuming) and port forwards; the dialog lists exactly which.
+ShellAs checks for a new version once, 5 seconds after each start. When there is one, a dialog opens with the version number and what changed; whether to download it is your decision, and nothing is downloaded unless you ask. A button stays at the top right of the title bar meanwhile. Once downloaded and verified, that button becomes “Restart to update”, which switches to the new version and reopens. Restarting closes open connections and stops transfers (keeping their progress for resuming) and port forwards; the dialog lists exactly which.
 
 A required update needs no click: it downloads by itself, ShellAs can’t be used until it’s installed, and its dialog cannot be closed.
 
