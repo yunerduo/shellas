@@ -16,7 +16,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
-use super::describe::notice_text;
+use super::describe::{auto_sync_label, notice_text};
+use super::model::AutoSync;
 use super::store::AccountStore;
 use crate::app::{
     ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, EditAccountNickname,
@@ -228,6 +229,23 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
         },
     )
     .default_value(false);
+    // 自动同步策略: what a sync settles on its own when the two sides
+    // differ, instead of the four-answer dialog.
+    let policy_reader = account.clone();
+    let policy_writer = account.clone();
+    let auto_sync = SettingField::dropdown(
+        AutoSync::ALL
+            .iter()
+            .map(|policy| ((*policy).key().into(), auto_sync_label(*policy)))
+            .collect(),
+        move |cx| policy_reader.read(cx).snapshot().auto_sync.key().into(),
+        move |key: SharedString, cx| {
+            if let Some(policy) = AutoSync::from_key(&key) {
+                policy_writer.update(cx, |account, cx| account.set_auto_sync(policy, cx))
+            }
+        },
+    )
+    .default_value(AutoSync::Ask.key());
     // 同步软件配置 belongs here, beside the switch that turns cloud sync on:
     // it only says whether the settings document travels, not where to find
     // a separate feature.
@@ -299,6 +317,8 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
         .items([
             SettingItem::new(t!("settings.account.cloud_sync"), cloud_sync)
                 .description(t!("settings.account.cloud_sync_description")),
+            SettingItem::new(t!("settings.account.auto_sync"), auto_sync)
+                .description(t!("settings.account.auto_sync_description")),
             SettingItem::new(t!("settings.account.sync_config"), sync_config)
                 .description(t!("settings.account.sync_config_description")),
             SettingItem::new(t!("settings.account.remember_password"), remember)

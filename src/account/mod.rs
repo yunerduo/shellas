@@ -22,13 +22,14 @@ mod store;
 
 pub use avatar_crop::open_avatar_crop_dialog;
 pub use describe::{
-    account_error, email_problem, login_password_problem, new_password_problem, upload_error,
-    username_problem,
+    account_error, auto_sync_label, email_problem, login_password_problem, new_password_problem,
+    upload_error, username_problem,
 };
 pub use login_dialog::{LoginMode, open_login_dialog};
 pub use model::{
-    AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, EmailProblem, PasswordProblem,
-    UsernameProblem, check_email, check_login_password, check_new_password, check_username,
+    AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync, EmailProblem,
+    PasswordProblem, UsernameProblem, check_email, check_login_password, check_new_password,
+    check_username,
 };
 pub use popover::account_popover;
 pub use security_dialog::{open_change_email_dialog, open_change_password_dialog};

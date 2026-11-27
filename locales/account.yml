@@ -524,6 +524,21 @@ settings.account.cloud_sync:
 settings.account.cloud_sync_description:
   zh-CN: 上传到云端，并在其他登录同一账号的设备上使用。
   en: Upload here and use them on other devices signed in to the same account.
+settings.account.auto_sync:
+  zh-CN: 自动同步策略
+  en: Automatic sync
+settings.account.auto_sync_description:
+  zh-CN: 本地与云端不一致时怎么办。本机为主直接用这台电脑的覆盖云端；合并差异按照每一项的最后修改时间取较新的那个。
+  en: What happens when this computer and the cloud differ. This computer wins overwrites the cloud with these copies; Merge takes the later change of each item.
+settings.account.auto_sync.ask:
+  zh-CN: 每次询问
+  en: Ask every time
+settings.account.auto_sync.local:
+  zh-CN: 本机为主
+  en: This computer wins
+settings.account.auto_sync.merge:
+  zh-CN: 合并差异
+  en: Merge changes
 settings.account.remember_password:
   zh-CN: 记住同步密码
   en: Remember the sync password

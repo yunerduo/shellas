@@ -5,10 +5,20 @@
 use gpui_kit::SharedString;
 
 use super::model::{
-    AccountNotice, CodeProblem, EmailProblem, PasswordProblem, PhoneProblem, UsernameProblem,
+    AccountNotice, AutoSync, CodeProblem, EmailProblem, PasswordProblem, PhoneProblem,
+    UsernameProblem,
 };
 use super::service::{AccountError, UploadError};
 use crate::i18n::t;
+
+/// 每次询问 / 本机为主 / 合并差异, as the dropdown lists them.
+pub fn auto_sync_label(policy: AutoSync) -> SharedString {
+    match policy {
+        AutoSync::Ask => t!("settings.account.auto_sync.ask"),
+        AutoSync::Local => t!("settings.account.auto_sync.local"),
+        AutoSync::Merge => t!("settings.account.auto_sync.merge"),
+    }
+}
 
 /// Why the account went back to signed out. Both are gentle: an offline or
 /// intranet machine is a supported way to work.

@@ -12,6 +12,42 @@ use serde_json::{Map, Value};
 use crate::app::data_dir;
 use crate::settings::ConfigSection;
 
+/// What a cloud sync does on its own when this computer and the cloud
+/// differ, instead of asking. 每次询问 asks, with the four answers in the
+/// dialog; the other two settle both documents without a dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoSync {
+    #[default]
+    Ask,
+    /// 本机为主: this computer's copies go over the cloud's.
+    Local,
+    /// 合并差异: of two changes to the same item, the later one wins.
+    Merge,
+}
+
+impl AutoSync {
+    /// The key `account.json` and the dropdown use; not the label.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Local => "local",
+            Self::Merge => "merge",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "ask" => Some(Self::Ask),
+            "local" => Some(Self::Local),
+            "merge" => Some(Self::Merge),
+            _ => None,
+        }
+    }
+
+    /// Every policy, in the order the dropdown lists them.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Local, Self::Merge];
+}
+
 /// The account's public state, as `account.json` keeps it. It never holds
 /// the login token or the sync password.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +72,8 @@ pub struct AccountProfile {
     pub quota_bytes: u64,
     pub used_bytes: u64,
     pub cloud_sync: bool,
+    /// What a sync settles on its own when the two sides differ.
+    pub auto_sync: AutoSync,
     /// Whether 软件配置 goes into the cloud settings document. Hosts and
     /// credentials always sync; turning this off only leaves the settings
     /// document out.
@@ -72,6 +110,9 @@ impl Default for AccountProfile {
             quota_bytes: 0,
             used_bytes: 0,
             cloud_sync: false,
+            // Asking is the safe default: nothing is overwritten without a
+            // word the first time.
+            auto_sync: AutoSync::default(),
             cloud_config: true,
             cloud_sections: None,
             remember_sync_password: false,
@@ -164,6 +205,11 @@ impl AccountProfile {
                 .get("cloud_sync")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            auto_sync: object
+                .get("auto_sync")
+                .and_then(Value::as_str)
+                .and_then(AutoSync::from_key)
+                .unwrap_or_default(),
             cloud_config: object
                 .get("cloud_config")
                 .and_then(Value::as_bool)
@@ -208,6 +254,7 @@ impl AccountProfile {
         object.insert("quota_bytes".into(), self.quota_bytes.into());
         object.insert("used_bytes".into(), self.used_bytes.into());
         object.insert("cloud_sync".into(), self.cloud_sync.into());
+        object.insert("auto_sync".into(), self.auto_sync.key().into());
         object.insert("cloud_config".into(), self.cloud_config.into());
         if let Some(sections) = &self.cloud_sections {
             object.insert(
@@ -289,6 +336,9 @@ pub struct AccountSnapshot {
     pub initial: String,
     pub email_avatar: bool,
     pub cloud_sync: bool,
+    /// What a sync settles on its own when this computer and the cloud
+    /// differ; see [`AutoSync`].
+    pub auto_sync: AutoSync,
     /// Whether 软件配置 goes into the cloud settings document.
     pub cloud_config: bool,
     /// The groups of 应用设置 the cloud settings document carries.
@@ -469,7 +519,7 @@ pub fn check_phone(phone: &str) -> Result<(), PhoneProblem> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountProfile, EmailProblem, check_code, check_email, check_login_password,
+        AccountProfile, AutoSync, EmailProblem, check_code, check_email, check_login_password,
         check_new_password, check_phone, check_required_email, check_username,
     };
 
@@ -487,6 +537,7 @@ mod tests {
             quota_bytes: 1024,
             used_bytes: 12,
             cloud_sync: true,
+            auto_sync: AutoSync::Merge,
             cloud_config: false,
             cloud_sections: None,
             remember_sync_password: true,
@@ -506,6 +557,8 @@ mod tests {
         assert_eq!(profile.username, "alice");
         assert_eq!(profile.quota_bytes, 0);
         assert!(profile.cloud_sync);
+        // No recorded policy asks first: the safe default.
+        assert_eq!(profile.auto_sync, AutoSync::Ask);
         // Software settings sync unless a profile turns them off.
         assert!(profile.cloud_config);
         assert_eq!(profile.settings_version, Some(7));

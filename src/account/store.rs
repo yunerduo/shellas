@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::cloud_sync;
 use super::gravatar;
-use super::model::{AccountNotice, AccountPhase, AccountProfile, AccountSnapshot};
+use super::model::{AccountNotice, AccountPhase, AccountProfile, AccountSnapshot, AutoSync};
 use super::remote_avatar;
 use crate::settings::ConfigSection;
 
@@ -470,6 +470,7 @@ impl AccountStore {
                 initial: profile.initial(),
                 email_avatar: profile.email_avatar,
                 cloud_sync: profile.cloud_sync,
+                auto_sync: profile.auto_sync,
                 cloud_config: profile.cloud_config,
                 cloud_sections: profile
                     .cloud_sections
@@ -1307,6 +1308,18 @@ impl AccountStore {
             return;
         };
         profile.cloud_sync = enabled;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// What a sync does on its own when the two sides differ. Recorded in
+    /// `account.json`; the question it replaces is the one a sync asks when
+    /// this is 每次询问.
+    pub fn set_auto_sync(&mut self, policy: AutoSync, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        profile.auto_sync = policy;
         self.persist(cx);
         cx.notify();
     }
