@@ -55,9 +55,11 @@ settings.category.external_cli:
 settings.category.bridge:
   zh-CN: 堡垒机
   en: Bastion hosts
+# 自己的同步服务器或文件夹，和「账号」下的云同步是两件事：这一页说的是
+# 用户自己准备的存储位置，所以叫「自定义同步」。
 settings.category.sync:
-  zh-CN: 云同步
-  en: Cloud sync
+  zh-CN: 自定义同步
+  en: Custom sync
 settings.category.application:
   zh-CN: 应用
   en: General
