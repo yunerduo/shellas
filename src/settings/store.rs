@@ -47,6 +47,10 @@ pub struct SettingsStore {
     settings: AppSettings,
     /// `None` keeps everything in memory.
     path: Option<PathBuf>,
+    /// Set while [`SettingsStore::adopt`] writes: those values and their
+    /// change stamps come from another computer, so they must not be stamped
+    /// again as this one's change.
+    quiet: bool,
 }
 
 impl EventEmitter<SettingsStoreEvent> for SettingsStore {}
@@ -58,6 +62,7 @@ impl SettingsStore {
         Self {
             settings: AppSettings::default(),
             path: None,
+            quiet: false,
         }
     }
 
@@ -82,6 +87,7 @@ impl SettingsStore {
             Self {
                 settings,
                 path: Some(path),
+                quiet: false,
             },
             problem,
         )
@@ -120,6 +126,15 @@ impl SettingsStore {
         }
     }
 
+    /// Change the settings as another computer's cloud document says, keeping
+    /// the document's own change stamps: this is not a change made here, and
+    /// must not outrank a later edit elsewhere in the next merge.
+    pub fn adopt(&mut self, change: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
+        self.quiet = true;
+        self.update(change, cx);
+        self.quiet = false;
+    }
+
     /// The in-memory half of `update`: `None` when the change changed
     /// nothing, otherwise how writing it went. Memory keeps the change
     /// either way.
@@ -133,6 +148,10 @@ impl SettingsStore {
         self.settings = shortened(self.settings.clone().normalized(), backgrounds.as_deref());
         if self.settings == before {
             return None;
+        }
+        if !self.quiet {
+            self.settings
+                .record_changes(&before, chrono::Utc::now().timestamp_millis().max(0) as u64);
         }
         Some(match &self.path {
             Some(path) => write(path, &self.settings),
@@ -282,6 +301,7 @@ mod tests {
         let mut store = SettingsStore {
             settings: AppSettings::default(),
             path: Some(path),
+            quiet: false,
         };
         let written = store.update_unnotified(|settings| settings.appearance = Appearance::Light);
         assert!(matches!(written, Some(Err(_))));

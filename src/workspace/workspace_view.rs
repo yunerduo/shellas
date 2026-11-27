@@ -68,7 +68,7 @@ use crate::forward::{
 };
 use crate::host::{
     ConnectionState, Dependents, ForwardId, GroupId, Host, HostConnection, HostId, HostLogin,
-    HostNode, HostPanel, HostStore, HostStoreEvent, Route, SavedTerminal, SavedTerminalId,
+    HostNode, HostOs, HostPanel, HostStore, HostStoreEvent, Route, SavedTerminal, SavedTerminalId,
     confirm_delete_group, confirm_delete_host, confirm_delete_hosts, open_group_dialog,
     open_host_dialog, open_quick_connect_dialog, open_temporary_connection_dialog,
 };
@@ -120,6 +120,10 @@ const INTERFACE_ZOOM_STEP: f32 = 2.;
 /// hits the backdrop. Just below popups (`POPUP_PRIORITY`) keeps a
 /// notification above any stack of dialogs without covering an open menu.
 const NOTIFICATION_PRIORITY: usize = gpui_kit::base::POPUP_PRIORITY - 1;
+/// How long after a local change the automatic cloud sync starts: long
+/// enough that a burst of changes (typing in a form, dragging a host) syncs
+/// once, short enough that it lands while the person is still there.
+const AUTO_SYNC_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Show a notification from code that runs while the window is still being
 /// built: loading what is on disk, starting the services.
 ///
@@ -141,6 +145,30 @@ fn notify_skipped(skipped: usize, window: &mut Window, cx: &mut App) {
             cx,
         );
     }
+}
+
+/// Every group's full path, spelled with plain slashes as a cloud document
+/// spells it, and the group it names.
+fn local_group_paths(store: &HostStore) -> std::collections::HashMap<String, GroupId> {
+    fn walk(
+        groups: &[crate::host::HostGroup],
+        parent: Option<GroupId>,
+        prefix: &str,
+        out: &mut std::collections::HashMap<String, GroupId>,
+    ) {
+        for group in groups.iter().filter(|group| group.parent == parent) {
+            let path = if prefix.is_empty() {
+                group.name.to_string()
+            } else {
+                format!("{prefix}/{}", group.name)
+            };
+            out.insert(path.clone(), group.id);
+            walk(groups, Some(group.id), &path, out);
+        }
+    }
+    let mut paths = std::collections::HashMap::new();
+    walk(store.groups(), None, "", &mut paths);
+    paths
 }
 
 /// Window options for the main workspace window: where it was last, as much
@@ -242,6 +270,12 @@ pub struct Workspace {
     /// The once-per-launch cloud sync has been started (or skipped because
     /// cloud sync is off), so a later resume event does not start another.
     startup_cloud_sync: bool,
+    /// What the last automatic sync was about to send, as a digest: a change
+    /// that does not alter either document (a terminal connecting, a group
+    /// expanded) must not start a sync.
+    cloud_sync_digest: Option<String>,
+    /// The debounce of an automatic sync: a burst of changes syncs once.
+    cloud_sync_timer: Option<Task<()>>,
     /// 同步. Without services in UI tests, so it never reaches a folder
     /// unless a test hands it a store.
     pub(super) sync: Entity<SyncService>,
@@ -553,6 +587,9 @@ impl Workspace {
                 },
             ),
             cx.observe(&store, |this, _, cx| this.on_saved_terminals_changed(cx)),
+            // 同步设置与主机 on: a local change reaches the cloud on its own.
+            cx.observe(&store, |this, _, cx| this.note_cloud_change(cx)),
+            cx.observe(&settings, |this, _, cx| this.note_cloud_change(cx)),
             cx.subscribe_in(
                 &forwards,
                 window,
@@ -799,6 +836,8 @@ impl Workspace {
             updater,
             announced_update: None,
             startup_cloud_sync: false,
+            cloud_sync_digest: None,
+            cloud_sync_timer: None,
             sync,
             analytics: None,
             local_terminal_provider,
@@ -1782,25 +1821,79 @@ impl Workspace {
     }
 
     /// Build both documents and hand them to the store, which compares them
-    /// with the cloud and asks at most once. 立即同步 and the start-up sync
-    /// both come through here.
+    /// with the cloud and settles the difference the way 自动同步策略 says.
+    /// 立即同步 and the start-up sync both come through here.
     fn start_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.cloud_documents(cx) {
+            Ok((settings, hosts)) => {
+                self.account
+                    .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
+            }
+            Err(error) => window.push_notification(Notification::error(error), cx),
+        }
+    }
+
+    /// The same without a window: an automatic sync runs off a timer, and
+    /// documents that cannot be built (never in practice) simply skip it.
+    fn start_cloud_sync_quiet(&mut self, cx: &mut Context<Self>) {
+        if !self.account.read(cx).snapshot().cloud_sync {
+            return;
+        }
+        // A question on screen is the user's to answer; `sync_now` would
+        // drop it.
+        if self.account.read(cx).decision().is_some() {
+            return;
+        }
+        if let Ok((settings, hosts)) = self.cloud_documents(cx) {
+            self.account
+                .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
+        }
+    }
+
+    /// Both documents a sync sends, from what this computer has now.
+    fn cloud_documents(&self, cx: &App) -> Result<(Option<Vec<u8>>, Vec<u8>), SharedString> {
         let include_config = self.account.read(cx).snapshot().cloud_config;
         let hosts = cloud_sync::hosts_document(self.store.read(cx));
         let settings = if include_config {
             let sections = self.account.read(cx).cloud_sections();
-            match cloud_sync::settings_document(&self.settings.read(cx).settings(), &sections) {
-                Ok(document) => Some(document),
-                Err(error) => {
-                    window.push_notification(Notification::error(error), cx);
-                    return;
-                }
-            }
+            Some(
+                cloud_sync::settings_document(&self.settings.read(cx).settings(), &sections)
+                    .map_err(SharedString::from)?,
+            )
         } else {
             None
         };
-        self.account
-            .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
+        Ok((settings, hosts))
+    }
+
+    /// A local change, with 同步设置与主机 on: the cloud copy follows within
+    /// a moment instead of waiting for 立即同步. Only a change that alters
+    /// one of the documents counts, and a burst of changes syncs once.
+    fn note_cloud_change(&mut self, cx: &mut Context<Self>) {
+        if !self.account.read(cx).snapshot().cloud_sync {
+            return;
+        }
+        if self.account.read(cx).decision().is_some() {
+            return;
+        }
+        let Ok((settings, hosts)) = self.cloud_documents(cx) else {
+            return;
+        };
+        let mut joined = settings.unwrap_or_default();
+        joined.push(0x1f);
+        joined.extend_from_slice(&hosts);
+        let digest = cloud_sync::sha256_hex(&joined);
+        if self.cloud_sync_digest.as_deref() == Some(digest.as_str()) {
+            return;
+        }
+        self.cloud_sync_digest = Some(digest);
+        // Replacing the task cancels the previous timer, so a burst syncs
+        // once, after the last change.
+        self.cloud_sync_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SYNC_DELAY).await;
+            this.update(cx, |workspace, cx| workspace.start_cloud_sync_quiet(cx))
+                .ok();
+        }));
     }
 
     fn on_change_account_avatar(
@@ -1942,7 +2035,7 @@ impl Workspace {
                 self.on_cloud_decision(decision, window, cx);
             }
             AccountEvent::CloudAdopted { settings, hosts } => {
-                self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), true, window, cx);
+                self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), window, cx);
             }
             AccountEvent::SignedIn => {
                 // One sync per launch. With cloud sync off the switch is
@@ -2000,6 +2093,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 自动同步策略: 本机为主 and 合并差异 are the answers this dialog
+        // would ask for, so they settle it here instead. A copy this
+        // computer cannot open can only be asked about.
+        let policy = self.account.read(cx).snapshot().auto_sync;
+        if policy != crate::account::AutoSync::Ask && !decision.unreadable() {
+            match policy {
+                crate::account::AutoSync::Merge => self.merge_decision(decision, window, cx),
+                _ => self
+                    .account
+                    .update(cx, |account, cx| account.overwrite_decision(cx)),
+            }
+            return;
+        }
         let mut kinds: Vec<String> = Vec::new();
         if decision.settings.is_some() {
             kinds.push(t!("account.kind.settings").to_string());
@@ -2100,7 +2206,7 @@ impl Workspace {
             .hosts
             .as_ref()
             .and_then(|side| side.plaintext.clone());
-        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), true, window, cx) {
+        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), window, cx) {
             return;
         }
         self.account
@@ -2111,34 +2217,75 @@ impl Workspace {
         let Some(decision) = self.account.read(cx).decision().cloned() else {
             return;
         };
-        let settings = decision
+        self.merge_decision(&decision, window, cx);
+    }
+
+    /// 合并差异 in full: both documents merged item by item, the merged
+    /// copies put on this computer, and what came out sent back up over the
+    /// versions this sync compared with.
+    fn merge_decision(
+        &mut self,
+        decision: &crate::account::CloudDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cloud_settings = decision
             .settings
             .as_ref()
             .and_then(|side| side.plaintext.clone());
-        let hosts = decision
+        let cloud_hosts = decision
             .hosts
             .as_ref()
             .and_then(|side| side.plaintext.clone());
-        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), false, window, cx) {
+        // A side that could not be opened cannot be merged: writing over it
+        // would lose whatever it holds. The dialog is the only way on.
+        if decision.unreadable() {
+            window.push_notification(
+                Notification::error(t!("account.sync_conflict.unreadable")),
+                cx,
+            );
             return;
         }
-        // The merged store is what goes back up, over the versions this
-        // sync compared with.
-        let hosts = cloud_sync::hosts_document(self.store.read(cx));
-        let settings = if decision.local_settings.is_some() {
-            let sections = self.account.read(cx).cloud_sections();
-            match cloud_sync::settings_document(&self.settings.read(cx).settings(), &sections) {
-                Ok(document) => Some(document),
+        let merged_settings = match (&cloud_settings, &decision.local_settings) {
+            (Some(cloud), Some(local)) => {
+                match cloud_sync::merge_settings_documents(local, cloud) {
+                    Ok(merged) => Some(merged),
+                    Err(error) => {
+                        window.push_notification(Notification::error(error), cx);
+                        return;
+                    }
+                }
+            }
+            (Some(_), None) => None,
+            // Nothing up there yet: what this computer has is the whole
+            // truth.
+            (None, Some(local)) => Some(local.clone()),
+            (None, None) => None,
+        };
+        let merged_hosts = match &cloud_hosts {
+            Some(cloud) => match cloud_sync::merge_hosts_documents(&decision.local_hosts, cloud) {
+                Ok(merged) => merged,
                 Err(error) => {
                     window.push_notification(Notification::error(error), cx);
                     return;
                 }
-            }
-        } else {
-            None
+            },
+            None => decision.local_hosts.clone(),
         };
-        self.account
-            .update(cx, |account, cx| account.upload_merged(settings, hosts, cx));
+        if let Some(bytes) = merged_settings.as_deref()
+            && let Err(error) = self.apply_settings_bytes(bytes, cx)
+        {
+            window.push_notification(Notification::error(error), cx);
+            return;
+        }
+        if let Err(error) = self.apply_merged_hosts_bytes(&merged_hosts, cx) {
+            window.push_notification(Notification::error(error), cx);
+            return;
+        }
+        window.push_notification(Notification::success(t!("account.notify.cloud_merged")), cx);
+        self.account.update(cx, |account, cx| {
+            account.upload_merged(merged_settings, merged_hosts, cx)
+        });
     }
 
     fn on_cloud_take_local(
@@ -2195,7 +2342,6 @@ impl Workspace {
         &mut self,
         settings: Option<&[u8]>,
         hosts: Option<&[u8]>,
-        replace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -2205,23 +2351,16 @@ impl Workspace {
             window.push_notification(Notification::error(error), cx);
             return false;
         }
-        if let Some(bytes) = hosts {
-            let result = if replace {
-                self.replace_hosts_bytes(bytes, cx)
-            } else {
-                self.merge_hosts_bytes(bytes, cx)
-            };
-            if let Err(error) = result {
-                window.push_notification(Notification::error(error), cx);
-                return false;
-            }
+        if let Some(bytes) = hosts
+            && let Err(error) = self.replace_hosts_bytes(bytes, cx)
+        {
+            window.push_notification(Notification::error(error), cx);
+            return false;
         }
-        let notification = if replace {
-            t!("account.notify.cloud_applied")
-        } else {
-            t!("account.notify.cloud_merged")
-        };
-        window.push_notification(Notification::success(notification), cx);
+        window.push_notification(
+            Notification::success(t!("account.notify.cloud_applied")),
+            cx,
+        );
         true
     }
 
@@ -2232,9 +2371,90 @@ impl Workspace {
     ) -> Result<(), SharedString> {
         let document = cloud_sync::read_settings_document(bytes).map_err(SharedString::from)?;
         self.settings.update(cx, |store, cx| {
-            store.update(|current| document.apply_to(current), cx)
+            // Adopted, not edited: the values and their change stamps come
+            // from another computer, and a merge must still be able to tell
+            // that a later change elsewhere is the later one.
+            store.adopt(
+                |current| {
+                    document.apply_to(current);
+                    for (path, at) in &document.settings.modified {
+                        current.modified.insert(path.clone(), *at);
+                    }
+                },
+                cx,
+            )
         });
         Ok(())
+    }
+
+    /// 合并差异 for hosts: a host this computer does not have is imported,
+    /// and one whose copy changed later elsewhere takes that copy's editable
+    /// fields. A host changed here later keeps this computer's, and a merge
+    /// deletes nothing.
+    fn apply_merged_hosts_bytes(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let records = cloud_sync::hosts_of(bytes).map_err(SharedString::from)?;
+        let fresh = self.store.update(cx, |store, cx| {
+            let saved: std::collections::HashMap<String, (HostId, u64)> = store
+                .hosts()
+                .iter()
+                .map(|host| {
+                    (
+                        host.public_id.as_str().to_owned(),
+                        (host.id, host.edited_ms),
+                    )
+                })
+                .collect();
+            let groups = local_group_paths(store);
+            let mut fresh = std::collections::BTreeSet::new();
+            for record in &records {
+                match saved.get(&record.public_id) {
+                    Some((id, edited)) if record.edited_ms > *edited => {
+                        let Some(mut draft) = store
+                            .hosts()
+                            .iter()
+                            .find(|host| host.id == *id)
+                            .map(|host| host.draft())
+                        else {
+                            continue;
+                        };
+                        draft.name = record.name.clone().into();
+                        draft.address = record.address.clone().into();
+                        draft.port = record.port;
+                        draft.user = record.user.clone().into();
+                        draft.notes = record.notes.clone().into();
+                        if let Some(group) = groups.get(&record.group) {
+                            draft.group = Some(*group);
+                        }
+                        store.update(*id, draft, cx);
+                        store.set_host_os(
+                            *id,
+                            record.os.as_deref().and_then(HostOs::from_stored),
+                            cx,
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Without a public id a host cannot be told apart
+                        // from the next one, so it is not imported.
+                        if !record.public_id.is_empty() {
+                            fresh.insert(record.public_id.clone());
+                        }
+                    }
+                }
+            }
+            fresh
+        });
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        // The hosts this computer does not have come in through the import
+        // path, which also makes the groups they sit in.
+        let only = cloud_sync::only_hosts(bytes, &fresh).map_err(SharedString::from)?;
+        self.merge_hosts_bytes(&only, cx)
     }
 
     fn replace_hosts_bytes(

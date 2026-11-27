@@ -127,8 +127,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// The marker naming the groups a settings document carries.
 pub const SECTIONS_KEY: &str = "sync_sections";
 
+/// The marker naming when each leaf of the settings last changed here:
+/// `{ "interface.font_size": 1763..., ... }`, milliseconds since the epoch.
+/// It travels with the document so two computers settle a field they both
+/// changed on the later change; see [`merge_settings_documents`].
+pub const MODIFIED_KEY: &str = "modified";
+
 /// The settings document: only the groups the user chose, taken from the
-/// `settings.json` shape on this computer.
+/// `settings.json` shape on this computer, with the change stamps of those
+/// groups' fields.
 pub fn settings_document(
     settings: &AppSettings,
     sections: &BTreeSet<ConfigSection>,
@@ -138,6 +145,7 @@ pub fn settings_document(
     else {
         return Err("settings are not an object".to_owned());
     };
+    let stamps = object.remove(MODIFIED_KEY);
     let fields: BTreeSet<&str> = sections
         .iter()
         .flat_map(|section| section.fields().iter().copied())
@@ -152,7 +160,146 @@ pub fn settings_document(
                 .collect(),
         ),
     );
+    if let Some(Value::Object(stamps)) = stamps {
+        let carried: serde_json::Map<String, Value> = stamps
+            .into_iter()
+            .filter(|(path, _)| fields.contains(path.split('.').next().unwrap_or_default()))
+            .collect();
+        if !carried.is_empty() {
+            object.insert(MODIFIED_KEY.to_owned(), Value::Object(carried));
+        }
+    }
     serde_json::to_vec(&Value::Object(object)).map_err(|error| error.to_string())
+}
+
+/// The settings documents of two computers, merged field by field: where
+/// both carry a different value for the same leaf, the one whose document
+/// says it changed later wins; a tie keeps `local`, the computer doing the
+/// merging. A leaf only one side has is kept as it is — nothing is dropped.
+pub fn merge_settings_documents(local: &[u8], cloud: &[u8]) -> Result<Vec<u8>, String> {
+    let local: Value = serde_json::from_slice(local).map_err(|error| error.to_string())?;
+    let cloud: Value = serde_json::from_slice(cloud).map_err(|error| error.to_string())?;
+    let sections: BTreeSet<ConfigSection> =
+        [&local, &cloud].into_iter().flat_map(sections_of).collect();
+    let fields: BTreeSet<&str> = sections
+        .iter()
+        .flat_map(|section| section.fields().iter().copied())
+        .collect();
+    let local_leaves = leaves(&local, &fields);
+    let cloud_leaves = leaves(&cloud, &fields);
+    let local_stamps = stamps_of(&local);
+    let cloud_stamps = stamps_of(&cloud);
+    let mut merged = serde_json::Map::new();
+    let mut modified = serde_json::Map::new();
+    let mut paths: BTreeSet<&String> = local_leaves.keys().collect();
+    paths.extend(cloud_leaves.keys());
+    for path in paths {
+        let here = local_leaves.get(path);
+        let there = cloud_leaves.get(path);
+        let value = match (here, there) {
+            (Some(here), Some(there)) if here != there => {
+                let here_at = local_stamps.get(path).copied().unwrap_or(0);
+                let there_at = cloud_stamps.get(path).copied().unwrap_or(0);
+                if there_at > here_at { there } else { here }
+            }
+            (Some(here), _) => here,
+            (None, Some(there)) => there,
+            (None, None) => continue,
+        };
+        set_path(&mut merged, path, value.clone());
+        let later = local_stamps
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+            .max(cloud_stamps.get(path).copied().unwrap_or(0));
+        if later > 0 {
+            modified.insert(path.clone(), later.into());
+        }
+    }
+    merged.insert(
+        SECTIONS_KEY.to_owned(),
+        Value::Array(
+            sections
+                .iter()
+                .map(|section| Value::String(section.key().to_owned()))
+                .collect(),
+        ),
+    );
+    if !modified.is_empty() {
+        merged.insert(MODIFIED_KEY.to_owned(), Value::Object(modified));
+    }
+    serde_json::to_vec(&Value::Object(merged)).map_err(|error| error.to_string())
+}
+
+/// The groups a settings document carries, or what a fresh account syncs
+/// when it predates the marker.
+fn sections_of(document: &Value) -> BTreeSet<ConfigSection> {
+    match document.get(SECTIONS_KEY) {
+        Some(Value::Array(keys)) => keys
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(ConfigSection::from_key)
+            .collect(),
+        _ => ConfigSection::default_selection(),
+    }
+}
+
+/// A document's change stamps, by leaf path.
+fn stamps_of(document: &Value) -> std::collections::BTreeMap<String, u64> {
+    document
+        .get(MODIFIED_KEY)
+        .and_then(Value::as_object)
+        .map(|stamps| {
+            stamps
+                .iter()
+                .filter_map(|(path, at)| Some((path.clone(), at.as_u64()?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The document's leaves of the carried fields, by path.
+fn leaves(document: &Value, fields: &BTreeSet<&str>) -> std::collections::BTreeMap<String, Value> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(object) = document.as_object() else {
+        return out;
+    };
+    for (key, value) in object {
+        if fields.contains(key.as_str()) {
+            flatten(key, value, &mut out);
+        }
+    }
+    out
+}
+
+/// One leaf, or a whole list: a list's order is part of its value.
+fn flatten(path: &str, value: &Value, out: &mut std::collections::BTreeMap<String, Value>) {
+    match value {
+        Value::Object(object) if !object.is_empty() => {
+            for (key, inner) in object {
+                flatten(&format!("{path}.{key}"), inner, out);
+            }
+        }
+        _ => {
+            out.insert(path.to_owned(), value.clone());
+        }
+    }
+}
+
+fn set_path(object: &mut serde_json::Map<String, Value>, path: &str, value: Value) {
+    let Some((first, rest)) = path.split_once('.') else {
+        object.insert(path.to_owned(), value);
+        return;
+    };
+    let entry = object
+        .entry(first.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(inner) = entry {
+        set_path(inner, rest, value);
+    }
 }
 
 /// A settings document read back from the cloud.
@@ -192,16 +339,23 @@ impl SettingsDocument {
 /// export time differ between computers.
 pub fn documents_agree(kind: super::service::SyncKind, a: &[u8], b: &[u8]) -> bool {
     match kind {
-        super::service::SyncKind::Settings => {
-            match (
-                serde_json::from_slice::<Value>(a),
-                serde_json::from_slice::<Value>(b),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => a == b,
-            }
-        }
+        super::service::SyncKind::Settings => settings_documents_agree(a, b),
         super::service::SyncKind::Hosts => hosts_documents_agree(a, b),
+    }
+}
+
+/// Compare two settings documents by what they set. The change stamps are
+/// bookkeeping for a merge, not a setting: two computers that set the same
+/// values at different times agree, and must not be sent to a conflict.
+fn settings_documents_agree(a: &[u8], b: &[u8]) -> bool {
+    let without_stamps = |bytes: &[u8]| -> Option<Value> {
+        let mut value: Value = serde_json::from_slice(bytes).ok()?;
+        value.as_object_mut()?.remove(MODIFIED_KEY);
+        Some(value)
+    };
+    match (without_stamps(a), without_stamps(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -291,27 +445,7 @@ pub fn hosts_archive(bytes: &[u8]) -> Result<shellrs_hosts::portable::Archive, S
 
 /// Hosts and groups reduced to what actually differs between computers.
 fn hosts_shape(value: &Value) -> (Vec<String>, Vec<String>) {
-    let groups: Vec<(i64, String, Option<i64>)> = value
-        .get("groups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|group| {
-            Some((
-                group.get("id").and_then(Value::as_i64)?,
-                group
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                group.get("parent").and_then(Value::as_i64),
-            ))
-        })
-        .collect();
-    let mut paths = std::collections::HashMap::new();
-    for (id, _, _) in &groups {
-        resolve_group(*id, &groups, &mut paths, 0);
-    }
+    let paths = group_paths(value);
     let mut group_paths: Vec<String> = paths.values().cloned().collect();
     group_paths.sort();
     let mut hosts: Vec<String> = value
@@ -379,6 +513,263 @@ fn resolve_group(
     path
 }
 
+/// The hosts documents of two computers, merged host by host: a host both
+/// have is taken from the side that changed it later, a host only one side
+/// has is kept, and groups are kept by their full path. Nothing is deleted,
+/// and the result is a full document, fit to be uploaded as it is.
+pub fn merge_hosts_documents(local: &[u8], cloud: &[u8]) -> Result<Vec<u8>, String> {
+    let local: Value = serde_json::from_slice(local).map_err(|error| error.to_string())?;
+    let cloud: Value = serde_json::from_slice(cloud).map_err(|error| error.to_string())?;
+    let mut groups: std::collections::BTreeMap<String, (u64, Value)> =
+        std::collections::BTreeMap::new();
+    let mut hosts: std::collections::BTreeMap<String, (u64, Value, String)> =
+        std::collections::BTreeMap::new();
+    // This computer's copy first, so a tie stays with it.
+    for document in [&local, &cloud] {
+        let paths = group_paths(document);
+        for (id, record) in groups_by_id(document) {
+            let Some(path) = paths.get(&id).filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            let edited = edited_ms(&record);
+            let later = groups.get(path).is_none_or(|(seen, _)| edited > *seen);
+            if later {
+                groups.insert(path.clone(), (edited, record));
+            }
+        }
+        for host in hosts_in(document) {
+            let edited = edited_ms(&host);
+            let group = host
+                .get("group")
+                .and_then(Value::as_i64)
+                .and_then(|id| paths.get(&id).cloned())
+                .unwrap_or_default();
+            let key = host_identity(&host);
+            let later = hosts.get(&key).is_none_or(|(seen, _, _)| edited > *seen);
+            if later {
+                hosts.insert(key, (edited, host, group));
+            }
+        }
+    }
+    // Groups are numbered by path, so a parent's number is known before its
+    // children's and a host can name its group.
+    let ids: std::collections::BTreeMap<&str, i64> = groups
+        .keys()
+        .enumerate()
+        .map(|(index, path)| (path.as_str(), index as i64 + 1))
+        .collect();
+    let groups_out: Vec<Value> = groups
+        .iter()
+        .map(|(path, (_, record))| {
+            let parent = path
+                .rsplit_once('/')
+                .and_then(|(parent, _)| ids.get(parent).copied());
+            json!({
+                "id": ids[path.as_str()],
+                "sync_id": record.get("sync_id").cloned().unwrap_or(Value::Null),
+                "name": path.rsplit('/').next().unwrap_or(path.as_str()),
+                "parent": parent,
+                "sort_order": record.get("sort_order").cloned().unwrap_or(json!(0)),
+                "edited_ms": record.get("edited_ms").cloned().unwrap_or(json!(0)),
+            })
+        })
+        .collect();
+    let hosts_out: Vec<Value> = hosts
+        .values()
+        .enumerate()
+        .map(|(index, (_, host, group))| {
+            let mut host = host.clone();
+            if let Value::Object(object) = &mut host {
+                object.insert("id".to_owned(), json!(index as i64 + 1));
+                object.insert(
+                    "group".to_owned(),
+                    ids.get(group.as_str())
+                        .copied()
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            host
+        })
+        .collect();
+    let document = json!({
+        "format": HOSTS_FORMAT,
+        "version": HOSTS_VERSION,
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "hosts": hosts_out,
+        "groups": groups_out,
+    });
+    serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())
+}
+
+/// A hosts document cut down to the hosts `wanted` names by public id, with
+/// the groups those hosts sit in: what importing just those needs, without
+/// emptying the groups a merge left alone.
+pub fn only_hosts(bytes: &[u8], wanted: &BTreeSet<String>) -> Result<Vec<u8>, String> {
+    let document: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let paths = group_paths(&document);
+    let hosts: Vec<Value> = hosts_in(&document)
+        .into_iter()
+        .filter(|host| {
+            host.get("public_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| wanted.contains(id))
+        })
+        .collect();
+    let needed: BTreeSet<String> = hosts
+        .iter()
+        .filter_map(|host| {
+            host.get("group")
+                .and_then(Value::as_i64)
+                .and_then(|id| paths.get(&id).cloned())
+        })
+        .collect();
+    // A group comes along when a kept host sits in it or below it; every
+    // ancestor of such a group comes along that way too.
+    let groups: Vec<Value> = groups_by_id(&document)
+        .into_iter()
+        .filter(|(id, _)| {
+            paths.get(id).is_some_and(|path| {
+                needed
+                    .iter()
+                    .any(|need| need == path || need.starts_with(&format!("{path}/")))
+            })
+        })
+        .map(|(_, record)| record)
+        .collect();
+    let document = json!({
+        "format": HOSTS_FORMAT,
+        "version": HOSTS_VERSION,
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "hosts": hosts,
+        "groups": groups,
+    });
+    serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())
+}
+
+/// One host of a hosts document, as putting a merge onto this computer
+/// needs it: which saved host it is, what changed, and which group by path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudHost {
+    pub public_id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub user: String,
+    pub notes: String,
+    /// The group's full path, empty for a host at the root.
+    pub group: String,
+    /// The detected system, as the database spells it.
+    pub os: Option<String>,
+    pub edited_ms: u64,
+}
+
+/// Every host of a hosts document, with its group's path.
+pub fn hosts_of(bytes: &[u8]) -> Result<Vec<CloudHost>, String> {
+    let document: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let paths = group_paths(&document);
+    Ok(hosts_in(&document)
+        .into_iter()
+        .map(|host| {
+            let text = |key: &str| {
+                host.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            CloudHost {
+                public_id: text("public_id"),
+                name: text("name"),
+                address: text("address"),
+                port: host.get("port").and_then(Value::as_u64).unwrap_or(22) as u16,
+                user: text("user"),
+                notes: text("notes"),
+                group: host
+                    .get("group")
+                    .and_then(Value::as_i64)
+                    .and_then(|id| paths.get(&id).cloned())
+                    .unwrap_or_default(),
+                os: host.get("os").and_then(Value::as_str).map(str::to_owned),
+                edited_ms: edited_ms(&host),
+            }
+        })
+        .collect())
+}
+
+fn edited_ms(record: &Value) -> u64 {
+    record.get("edited_ms").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// What makes a host the same host on two computers. The public id is made
+/// for this; a document from an older build is matched by what it says.
+fn host_identity(host: &Value) -> String {
+    let text = |key: &str| {
+        host.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match host.get("public_id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ => format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            text("name"),
+            text("address"),
+            host.get("port").and_then(Value::as_u64).unwrap_or(22),
+            text("user")
+        ),
+    }
+}
+
+fn groups_by_id(document: &Value) -> Vec<(i64, Value)> {
+    document
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| Some((group.get("id").and_then(Value::as_i64)?, group.clone())))
+        .collect()
+}
+
+fn hosts_in(document: &Value) -> Vec<Value> {
+    document
+        .get("hosts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Each group's full path in a hosts document, by the document's own id.
+fn group_paths(document: &Value) -> std::collections::HashMap<i64, String> {
+    let groups = group_rows(document);
+    let mut paths = std::collections::HashMap::new();
+    for (id, _, _) in &groups {
+        resolve_group(*id, &groups, &mut paths, 0);
+    }
+    paths
+}
+
+/// The groups of a hosts document as id, name and parent.
+fn group_rows(document: &Value) -> Vec<(i64, String, Option<i64>)> {
+    document
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            Some((
+                group.get("id").and_then(Value::as_i64)?,
+                group
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                group.get("parent").and_then(Value::as_i64),
+            ))
+        })
+        .collect()
+}
+
 /// The hosts document: the hosts and groups as data, without credentials,
 /// keys or any other secret. A cloud copy is for review and backup here;
 /// the sync core's device files remain the way hosts travel between
@@ -404,6 +795,9 @@ pub fn hosts_document(store: &HostStore) -> Vec<u8> {
                 "sort_order": host.sort_order,
                 "os": host.os.map(|os| os.as_str()),
                 "directory_follow": host.directory_follow,
+                // When this host last changed here: the merge settles a
+                // host two computers both changed on the later one.
+                "edited_ms": host.edited_ms,
             })
         })
         .collect();
@@ -413,9 +807,12 @@ pub fn hosts_document(store: &HostStore) -> Vec<u8> {
         .map(|group| {
             json!({
                 "id": group.id.0,
+                // The identity a merge matches groups by, across computers.
+                "sync_id": group.sync_id.as_str(),
                 "name": group.name.to_string(),
                 "parent": group.parent.map(|id| id.0),
                 "sort_order": group.sort_order,
+                "edited_ms": group.edited_ms,
             })
         })
         .collect();
@@ -523,6 +920,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_settings_document_carries_when_each_field_changed() {
+        let mut settings = AppSettings::default();
+        settings.interface.font_size = 15.0;
+        settings
+            .modified
+            .insert("interface.font_size".to_owned(), 42);
+        settings.modified.insert("window.width".to_owned(), 43);
+        let sections = BTreeSet::from([ConfigSection::Appearance]);
+        let document = super::settings_document(&settings, &sections).unwrap();
+        let value: Value = serde_json::from_slice(&document).unwrap();
+        assert_eq!(value["modified"]["interface.font_size"], json!(42));
+        // A field the document does not carry keeps out, stamps included.
+        assert!(value["modified"].get("window.width").is_none());
+        // And the stamps read back with the values.
+        let read = super::read_settings_document(&document).unwrap();
+        assert_eq!(read.settings.modified.get("interface.font_size"), Some(&42));
+    }
+
     fn hosts_json(hosts: Value, groups: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "format": HOSTS_FORMAT,
@@ -600,5 +1016,213 @@ mod tests {
         assert_eq!(archive.hosts[0].group.as_deref(), Some("2"));
         assert_eq!(archive.groups.len(), 2);
         assert_eq!(archive.groups[1].parent.as_deref(), Some("1"));
+    }
+
+    /// A settings document with one field and the stamp it changed at.
+    fn settings_json(font_size: f64, changed_at: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "sync_sections": ["appearance"],
+            "interface": {"font_size": font_size},
+            "modified": {"interface.font_size": changed_at},
+        }))
+        .unwrap()
+    }
+
+    fn merged_font_size(local: &[u8], cloud: &[u8]) -> f64 {
+        let merged: Value =
+            serde_json::from_slice(&super::merge_settings_documents(local, cloud).unwrap())
+                .unwrap();
+        merged["interface"]["font_size"].as_f64().unwrap()
+    }
+
+    #[test]
+    fn a_settings_merge_takes_the_later_change_of_each_field() {
+        // Changed here later: this computer's value stays.
+        assert_eq!(
+            merged_font_size(&settings_json(13.0, 300), &settings_json(18.0, 100)),
+            13.0
+        );
+        // Changed there later: the cloud copy wins.
+        assert_eq!(
+            merged_font_size(&settings_json(13.0, 100), &settings_json(18.0, 300)),
+            18.0
+        );
+        // A document without stamps (an older build) never outranks a
+        // change made here.
+        assert_eq!(
+            merged_font_size(&settings_json(13.0, 100), &settings_json(18.0, 0)),
+            13.0
+        );
+    }
+
+    #[test]
+    fn the_change_stamps_are_not_part_of_the_comparison() {
+        // The same values set at different times on two computers agree:
+        // stamps only matter when the values themselves differ.
+        assert!(super::documents_agree(
+            crate::account::service::SyncKind::Settings,
+            &settings_json(13.0, 100),
+            &settings_json(13.0, 900),
+        ));
+        assert!(!super::documents_agree(
+            crate::account::service::SyncKind::Settings,
+            &settings_json(13.0, 900),
+            &settings_json(18.0, 100),
+        ));
+    }
+
+    #[test]
+    fn a_merge_keeps_a_field_only_one_side_has() {
+        let local = serde_json::to_vec(&json!({
+            "sync_sections": ["appearance"],
+            "interface": {"font_size": 13.0},
+        }))
+        .unwrap();
+        let cloud = serde_json::to_vec(&json!({
+            "sync_sections": ["appearance"],
+            "language": "en",
+            "modified": {"language": 5},
+        }))
+        .unwrap();
+        let merged: Value =
+            serde_json::from_slice(&super::merge_settings_documents(&local, &cloud).unwrap())
+                .unwrap();
+        assert_eq!(merged["interface"]["font_size"], json!(13.0));
+        assert_eq!(merged["language"], json!("en"));
+        assert_eq!(merged["modified"]["language"], json!(5));
+    }
+
+    fn host_edited(id: i64, public_id: &str, name: &str, edited_ms: u64) -> Value {
+        let mut host = host(id, name, 22, None);
+        host["public_id"] = json!(public_id);
+        host["edited_ms"] = json!(edited_ms);
+        host
+    }
+
+    #[test]
+    fn a_hosts_merge_takes_the_later_change_of_each_host() {
+        // The cloud changed web later: its name and port win.
+        let local = hosts_json(json!([host_edited(1, "p-1", "web", 100)]), json!([]));
+        let cloud = hosts_json(
+            json!([{
+                "id": 4,
+                "public_id": "p-1",
+                "name": "web",
+                "protocol": "ssh",
+                "address": "example.test",
+                "port": 2222,
+                "user": "root",
+                "auth": "password",
+                "group": null,
+                "notes": "",
+                "os": null,
+                "edited_ms": 300,
+            }]),
+            json!([]),
+        );
+        let merged: Value =
+            serde_json::from_slice(&super::merge_hosts_documents(&local, &cloud).unwrap()).unwrap();
+        assert_eq!(merged["hosts"][0]["port"], json!(2222));
+
+        // The other way round, this computer's copy stays, and a host only
+        // the cloud had is added.
+        let local = hosts_json(json!([host_edited(1, "p-1", "web", 300)]), json!([]));
+        let cloud = hosts_json(
+            json!([
+                host_edited(4, "p-1", "web-cloud", 100),
+                host_edited(5, "p-2", "db", 100),
+            ]),
+            json!([]),
+        );
+        let merged: Value =
+            serde_json::from_slice(&super::merge_hosts_documents(&local, &cloud).unwrap()).unwrap();
+        let hosts = merged["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert!(
+            hosts
+                .iter()
+                .any(|host| host["public_id"] == json!("p-1") && host["name"] == json!("web"))
+        );
+        assert!(hosts.iter().any(|host| host["public_id"] == json!("p-2")));
+    }
+
+    #[test]
+    fn a_merge_keeps_the_groups_its_hosts_sit_in() {
+        let local = hosts_json(
+            json!([host_edited(1, "p-1", "web", 100)]),
+            json!([group(1, "生产", None)]),
+        );
+        let cloud = hosts_json(
+            json!([{
+                "id": 9,
+                "public_id": "p-9",
+                "name": "db",
+                "protocol": "ssh",
+                "address": "db.test",
+                "port": 22,
+                "user": "root",
+                "auth": "password",
+                "group": 8,
+                "notes": "",
+                "os": null,
+                "edited_ms": 100,
+            }]),
+            json!([group(7, "生产", None), group(8, "华东", Some(7))]),
+        );
+        let merged =
+            serde_json::from_slice::<Value>(&super::merge_hosts_documents(&local, &cloud).unwrap())
+                .unwrap();
+        let archive = super::hosts_archive(&serde_json::to_vec(&merged).unwrap()).unwrap();
+        let paths: Vec<_> = super::group_paths(&merged).into_values().collect();
+        assert!(paths.contains(&"生产".to_owned()));
+        assert!(paths.contains(&"生产/华东".to_owned()));
+        // The cloud's host keeps the cloud group, now under the merged tree.
+        let db = archive.hosts.iter().find(|host| host.name == "db").unwrap();
+        let id = db.group.clone().unwrap();
+        let group = archive.groups.iter().find(|group| group.id == id).unwrap();
+        let parent = group.parent.clone().unwrap();
+        let parent = archive
+            .groups
+            .iter()
+            .find(|group| group.id == parent)
+            .unwrap();
+        assert_eq!(parent.name, "生产");
+    }
+
+    #[test]
+    fn only_hosts_keeps_the_groups_those_hosts_sit_in() {
+        let bytes = hosts_json(
+            json!([
+                host_edited(1, "p-1", "web", 1),
+                {
+                    "id": 2,
+                    "public_id": "p-2",
+                    "name": "db",
+                    "protocol": "ssh",
+                    "address": "db.test",
+                    "port": 22,
+                    "user": "root",
+                    "auth": "password",
+                    "group": 2,
+                    "notes": "",
+                    "os": null,
+                    "edited_ms": 1,
+                },
+            ]),
+            json!([
+                group(1, "生产", None),
+                group(2, "测试", None),
+                group(3, "华东", Some(1))
+            ]),
+        );
+        let wanted = std::collections::BTreeSet::from(["p-2".to_owned()]);
+        let only = super::only_hosts(&bytes, &wanted).unwrap();
+        let archive = super::hosts_archive(&only).unwrap();
+        assert_eq!(archive.hosts.len(), 1);
+        assert_eq!(archive.hosts[0].name, "db");
+        // Only the group the kept host sits in comes along: neither 生产 nor
+        // its child 华东 is used by one.
+        assert_eq!(archive.groups.len(), 1);
+        assert_eq!(archive.groups[0].name, "测试");
     }
 }

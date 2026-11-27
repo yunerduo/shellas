@@ -89,6 +89,70 @@ pub struct AppSettings {
     /// The AI assistant: which model service it talks to. The API key is in
     /// the system keychain, never here.
     pub assistant: crate::assistant::settings::AssistantSettings,
+    /// When each leaf of these settings last changed on this computer, in
+    /// milliseconds since the epoch, keyed by the leaf's path
+    /// (`interface.font_size`). It travels in the cloud settings document so
+    /// two computers can settle a field both changed on the later one; see
+    /// [`AppSettings::record_changes`]. Written by `SettingsStore` only.
+    pub modified: BTreeMap<String, u64>,
+}
+
+impl AppSettings {
+    /// Stamp every leaf that differs from `before` with `at_ms`, so a merge
+    /// on another computer knows which side of a field is the later change.
+    pub fn record_changes(&mut self, before: &Self, at_ms: u64) {
+        let (Ok(old), Ok(new)) = (serde_json::to_value(before), serde_json::to_value(&*self))
+        else {
+            return;
+        };
+        let mut changed = Vec::new();
+        changed_leaves(&old, &new, "", &mut changed);
+        for path in changed {
+            // The stamps themselves are not a setting.
+            if path == "modified" || path.starts_with("modified.") {
+                continue;
+            }
+            self.modified.insert(path, at_ms);
+        }
+    }
+}
+
+/// The leaf paths at which `after` says something else than `before`.
+fn changed_leaves(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) => {
+            for (key, after) in after {
+                let leaf = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match before.get(key) {
+                    Some(before) => changed_leaves(before, after, &leaf, out),
+                    None => out.push(leaf),
+                }
+            }
+            for key in before.keys().filter(|key| !after.contains_key(*key)) {
+                out.push(if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                });
+            }
+        }
+        // A list changes as a whole: its order is part of the value.
+        _ => {
+            if before != after {
+                out.push(path.to_owned());
+            }
+        }
+    }
 }
 
 /// What 界面字号 offers, in pixels.
@@ -842,6 +906,28 @@ impl Appearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_stamps_the_leaves_it_changed() {
+        let mut settings = AppSettings::default();
+        let before = settings.clone();
+        settings.interface.font_size = 15.0;
+        settings.language = InterfaceLanguage::English;
+        settings.record_changes(&before, 700);
+        assert_eq!(settings.modified.get("interface.font_size"), Some(&700));
+        assert_eq!(settings.modified.get("language"), Some(&700));
+        // A leaf the change did not touch keeps no stamp, and the stamps
+        // themselves are not a setting.
+        assert_eq!(settings.modified.get("interface.line_height"), None);
+        assert!(!settings.modified.contains_key("modified"));
+
+        // The next change stamps only what it changed.
+        let before = settings.clone();
+        settings.language = InterfaceLanguage::SimplifiedChinese;
+        settings.record_changes(&before, 900);
+        assert_eq!(settings.modified.get("language"), Some(&900));
+        assert_eq!(settings.modified.get("interface.font_size"), Some(&700));
+    }
 
     #[test]
     fn background_pictures_are_off_until_chosen_and_a_stray_value_is_put_right() {
