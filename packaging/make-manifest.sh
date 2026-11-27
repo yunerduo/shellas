@@ -63,7 +63,7 @@ jq -n -j \
     --arg channel "$channel" \
     --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --rawfile notes "$notes" \
-    --arg notes_url "https://shellrs.com/changelog#$version" \
+    --arg notes_url "https://shellrs.com/changelog#v$version" \
     --argjson mac_arm "$(asset "$mac_arm")" \
     --argjson mac_intel "$(asset "$mac_intel")" \
     --argjson win "$(asset "$win")" \

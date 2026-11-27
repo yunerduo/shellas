@@ -375,7 +375,7 @@ jobs:
             --arg channel "$CHANNEL" \
             --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --rawfile notes "$work/notes.md" \
-            --arg notes_url "$PUBLIC_URL/changelog#$VERSION" \
+            --arg notes_url "$PUBLIC_URL/changelog#v$VERSION" \
             --argjson mac_arm "$(asset "$mac_arm")" \
             --argjson mac_intel "$(asset "$mac_intel")" \
             --argjson win "$(asset "$win")" \
