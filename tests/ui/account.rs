@@ -1035,7 +1035,7 @@ mod dek_sync_ui {
     }
 
     #[gpui_kit::test]
-    fn change_password_rewraps_dek_and_signs_out(cx: &mut TestAppContext) {
+    fn change_password_rewraps_dek_signs_out_and_reopens_login(cx: &mut TestAppContext) {
         let (handle, workspace) = open_workspace(cx);
         let (_dek, _code, sync_key) = build_sync_key_for("InitialPass#2026");
         let mut fake = FakeAccountState::new("erin", "InitialPass#2026");
@@ -1089,6 +1089,10 @@ mod dek_sync_ui {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(!workspace.read(cx).account().read(cx).is_signed_in());
+            // 服务端作废了全部会话，账号已经签出，登录框应当自动重新拉起，
+            // 用户不必再自己点一次「登录」。拉起来的是登录那一半，不是注册。
+            assert!(window.try_find("account-username").is_some());
+            assert!(window.try_find("account-email").is_none());
         })
         .unwrap();
 

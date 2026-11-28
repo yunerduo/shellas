@@ -2197,6 +2197,13 @@ impl Workspace {
                     Notification::success(t!("account.notify.password_changed")),
                     cx,
                 );
+                // 服务端作废了全部会话，这一台也在里面，账号已经签出。改密码的
+                // 对话框紧接着就会关掉，所以登录框要延到下一帧再拉起，否则会被
+                // 那次 close_dialog 一起收走。
+                let account = self.account.clone();
+                window.defer(cx, move |window, cx| {
+                    open_login_dialog(account, LoginMode::SignIn, window, cx);
+                });
             }
             AccountEvent::EmailChanged(email) => {
                 window.push_notification(
