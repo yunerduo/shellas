@@ -4,6 +4,22 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (Agree ShellAs’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.27]
+
+### New
+
+- Cloud sync no longer needs a separate sync password: once you are registered or signed in, the same login password unlocks your data in the cloud. Changing your password re-wraps the sync key along with it, so there is only one password to remember.
+- Turning on cloud sync for the first time generates a recovery code. Write it down and keep it safe: it is how you get your cloud data back on another machine or after forgetting your password. The recovery code is only generated and replaced when you ask for it, never rewritten for you.
+- The cloud sync section in Settings now spells out the current state. When your cloud data cannot be opened (for example, after changing the password on another machine), it offers two ways out: recover with the recovery code, or confirm that the old cloud data can be discarded and rebuild it from this machine.
+
+### Improved
+
+- After a successful password change you land back on the sign-in screen automatically, with no extra click.
+
+### Fixed
+
+- Fixed some known issues.
+
 ## [0.1.26]
 
 ### Improved
