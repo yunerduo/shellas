@@ -26,3 +26,12 @@
 /data/
 /login.json
 /.screenshots/
+
+# 本机联调时拷进来的服务端副本，含 node_modules、.env 与本地 shellas.db，绝不提交。
+/server/
+# 本机试打包的产物。
+/dist-local/
+/build-windows.log
+# 某个工具按响应体哈希落下的临时文件，内容是后台令牌文件的路径。只忽略这一个文件名，
+# 不按「一串十六进制」的形态整类忽略，免得误伤正经文件。
+/f9d4f4404058b8ef07ce0fedd523f959aa10d95fd8bfd25b2569724015f0e56ef5a2bcabdc62d47c683b3e5d58dd5989
