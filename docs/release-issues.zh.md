@@ -8,12 +8,12 @@
 
 | 编号 | 问题 | 能否立刻动 | 备注 |
 | --- | --- | --- | --- |
-| P-1 | 打 tag 会触发上游遗留的 `release.yml` | **已完成** | 已删 `release.yml` 并更新 `AGENTS.md` 与 `docs/release.md` §9（待统一提交） |
-| P-2 | beta 通道实际不可用 | **已修复（待线上终验）** | 已定方案 A：`package.yml` 按任务透传 `SHELLAS_UPDATE_CHANNEL` 并纳入缓存键，待实发一版 `-beta.1` 终验 |
-| P-3 | CI 发不了强制更新（清单没有 `severity`） | **已完成** | 已在 `package.yml` 加 `severity` 选择项并写入清单，更新 `docs/release.md`（待统一提交） |
-| P-4 | CI 硬性要求五平台齐全 | **已定：保持现状** | 选方案 B，要求五平台齐全，不改 `package.yml` 硬校验 |
-| P-5 | 官网首页版本号硬编码，停在 v0.1.21 | **已完成（待站点部署）** | 首页已改用 `latest_stable` 动态填充，空库 200 无过期版本，已补单测并更新运维手册 §8（待统一提交与部署） |
-| P-6 | 数据目录路径在两份旧文档里说法不一致 | **已完成** | 后端 README 与运维手册 §4 已统一为 compose 同目录下的 `data` 并保留 `docker inspect` 判据（待统一提交） |
+| P-1 | 打 tag 会触发上游遗留的 `release.yml` | **已完成** | 已删 `release.yml` 并更新 `AGENTS.md` 与 `docs/release.md` §9（提交 `7f06221`） |
+| P-2 | beta 通道实际不可用 | **已修复（待线上终验）** | 已定方案 A：`package.yml` 按任务透传 `SHELLAS_UPDATE_CHANNEL` 并纳入缓存键，待实发一版 `-beta.1` 终验（提交 `7f06221`） |
+| P-3 | CI 发不了强制更新（清单没有 `severity`） | **已完成** | 已在 `package.yml` 加 `severity` 选择项并写入清单，更新 `docs/release.md`（提交 `7f06221`） |
+| P-4 | CI 硬性要求五平台齐全 | **已定：保持现状** | 选方案 B，要求五平台齐全，不改 `package.yml` 硬校验（提交 `7f06221`） |
+| P-5 | 官网首页版本号硬编码，停在 v0.1.21 | **已完成（待站点部署）** | 首页已改用 `latest_stable` 动态填充，空库 200 无过期版本，已补单测并更新运维手册 §8（后端提交 `cd42175`） |
+| P-6 | 数据目录路径在两份旧文档里说法不一致 | **已完成** | 后端 README 与运维手册 §4 已统一为 compose 同目录下的 `data` 并保留 `docker inspect` 判据（后端提交 `cd42175`） |
 | P-7 | `.pipeline-token` 是否轮换 | 不需要动 | **已定：不轮换** |
 
 动 P-1、P-3、P-5、P-6 之前，先读客户端仓库 `docs/release.md` 与后端仓库 `docs/release-ops-manual.zh.md`：这两份是当前流程的准绳，改完代码要同步改它们，否则下次又会出现文档与实现不一致。
@@ -51,7 +51,7 @@
 3. `docs/release.md` 第 9 节改写成「tag 不触发任何发布」，不再描述一个已删掉的文件。
 4. `AGENTS.md` 的「与上游的关系与同步」补一句：同步上游后该文件若回来，保留删除。
 
-**能不能立刻动。** **已完成**（待统一提交）。改动内容：删除 `.github/workflows/release.yml`；在 `AGENTS.md`「与上游的关系与同步」补充同步上游时若该文件回来须保留删除；将 `docs/release.md` 第 9 节改写为「tag 不触发任何发布」。验证方式：确认 `.github/workflows/` 下已无 `release.yml` 且无引用 `dl.shellrs.com` / `R2_BUCKET` / `SITE_DEPLOY_HOOK` 的工作流。
+**能不能立刻动。** **已完成**（提交 `7f06221`）。改动内容：删除 `.github/workflows/release.yml`；在 `AGENTS.md`「与上游的关系与同步」补充同步上游时若该文件回来须保留删除；将 `docs/release.md` 第 9 节改写为「tag 不触发任何发布」。验证方式：确认 `.github/workflows/` 下已无 `release.yml` 且无引用 `dl.shellrs.com` / `R2_BUCKET` / `SITE_DEPLOY_HOOK` 的工作流。
 
 ---
 
@@ -85,7 +85,7 @@
 3. stable 的客户端检查更新拿不到这个 beta；beta 客户端能拿到。
 4. 正式版发布后 beta 通道跟着指向最新正式版。
 
-**能不能立刻动。** **已修复（待线上终验，待统一提交）**。已定方案 A：移除 `.github/workflows/package.yml` 工作流级的 `SHELLAS_UPDATE_CHANNEL: stable`，改为在 `macos`、`windows`、`linux` 三个构建任务的 `env` 中传入 `SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}`，并把 `needs.version.outputs.channel` 加入三个任务的 `Swatinem/rust-cache` `key`，防止编译期常量命中旧缓存；同步更新 `docs/release.md` 第 5 节。验证方式：YAML 语法校验通过，待下次实发一版 `-beta.1` 做线上端到端终验。
+**能不能立刻动。** **已修复（待线上终验，提交 `7f06221`）**。已定方案 A：移除 `.github/workflows/package.yml` 工作流级的 `SHELLAS_UPDATE_CHANNEL: stable`，改为在 `macos`、`windows`、`linux` 三个构建任务的 `env` 中传入 `SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}`，并把 `needs.version.outputs.channel` 加入三个任务的 `Swatinem/rust-cache` `key`，防止编译期常量命中旧缓存；同步更新 `docs/release.md` 第 5 节。验证方式：YAML 语法校验通过，待下次实发一版 `-beta.1` 做线上端到端终验。
 
 ---
 
@@ -117,7 +117,7 @@
 2. 不勾时仍是 `"severity":"recommended"`（或字段省略），客户端只提示不阻断。
 3. 后台「升级记录」里这一条的分级显示为「强制」。
 
-**能不能立刻动。** **已完成**（待统一提交）。改动内容：在 `.github/workflows/package.yml` 的 `workflow_dispatch.inputs` 新增 `severity`（`type: choice`，`options: [recommended, required]`，`default: recommended`，说明强制更新会阻断旧版本客户端），在 `publish` 任务的 `env` 透传 `SEVERITY`、校验其只能为 `recommended` / `required` 并写入 `jq` 生成的清单 `severity` 字段；同步更新 `docs/release.md` 第 2、3.2、5、7 节。验证方式：YAML 语法校验通过，且在本地用 `jq` 模拟校验了清单输出包含正确的 `severity` 字段（正式端到端验证可在下次测试发布时抽验）。
+**能不能立刻动。** **已完成**（提交 `7f06221`）。改动内容：在 `.github/workflows/package.yml` 的 `workflow_dispatch.inputs` 新增 `severity`（`type: choice`，`options: [recommended, required]`，`default: recommended`，说明强制更新会阻断旧版本客户端），在 `publish` 任务的 `env` 透传 `SEVERITY`、校验其只能为 `recommended` / `required` 并写入 `jq` 生成的清单 `severity` 字段；同步更新 `docs/release.md` 第 2、3.2、5、7 节。验证方式：YAML 语法校验通过，且在本地用 `jq` 模拟校验了清单输出包含正确的 `severity` 字段（正式端到端验证可在下次测试发布时抽验）。
 
 ---
 
@@ -181,7 +181,7 @@
 2. 在没有 `stable` 清单的库上（本地空库 `cargo run`）首页仍 200，且不显示任何过期版本号。
 3. `docs/release-ops-manual.zh.md` 第 8 节里「首页版本号是硬编码」这一条改掉或删掉。
 
-**能不能立刻动。** **已完成（待统一提交与一次站点部署）**。改动内容：`E:\CODE\shellas_admin\src\site.rs` 首页 `home()` 改由 `latest_stable` 动态填充版本号（`v<version> · Windows x64 · Linux x64`），无 `stable` 清单时退化为 `Windows x64 · Linux x64` 且 200 渲染；新增两个单元测试验证有清单与空库场景；同步更新 `docs/release-ops-manual.zh.md` 第 8 节。验证方式：后端 `cargo test`（93 passed）与 `cargo clippy --all-targets -- -D warnings`（0 warnings）通过，待下次站点部署上线后核对线上首页。
+**能不能立刻动。** **已完成（后端提交 `cd42175`，待一次站点部署）**。改动内容：`E:\CODE\shellas_admin\src\site.rs` 首页 `home()` 改由 `latest_stable` 动态填充版本号（`v<version> · Windows x64 · Linux x64`），无 `stable` 清单时退化为 `Windows x64 · Linux x64` 且 200 渲染；新增两个单元测试验证有清单与空库场景；同步更新 `docs/release-ops-manual.zh.md` 第 8 节。验证方式：后端 `cargo test`（93 passed）与 `cargo clippy --all-targets -- -D warnings`（0 warnings）通过，待下次站点部署上线后核对线上首页。
 
 ---
 
@@ -221,7 +221,7 @@ docker inspect shellas --format '{{range .Mounts}}{{.Source}} -> {{.Destination}
 2. 按文档给出的命令，能定位到真实的 `shellas.db` 并成功跑一次 `PRAGMA integrity_check`。
 3. `docs/release-ops-manual.zh.md` 第 4 节的措辞与 README 一致。
 
-**能不能立刻动。** **已完成（待统一提交）**。改动内容：清理 `E:\CODE\shellas_admin\README.md` 与 `docs/release-ops-manual.zh.md` 第 4 节中全部 `server/data/`、`/opt/shellas/data` 矛盾写法，统一为「compose 同目录下的 `data`」，并保留 `docker inspect shellas --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'` 作为唯一判据。验证方式：全量检索后端 `README.md` 与 `docs/*.md`，`server/data` 与 `/opt/shellas/data` 匹配数为 0。
+**能不能立刻动。** **已完成（后端提交 `cd42175`）**。改动内容：清理 `E:\CODE\shellas_admin\README.md` 与 `docs/release-ops-manual.zh.md` 第 4 节中全部 `server/data/`、`/opt/shellas/data` 矛盾写法，统一为「compose 同目录下的 `data`」，并保留 `docker inspect shellas --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'` 作为唯一判据。验证方式：全量检索后端 `README.md` 与 `docs/*.md`，`server/data` 与 `/opt/shellas/data` 匹配数为 0。
 
 ---
 

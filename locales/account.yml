@@ -745,8 +745,8 @@ settings.account.sync_now:
   zh-CN: 立即同步
   en: Sync now
 settings.account.sync_now_description:
-  zh-CN: 在本地与云端之间同步设置与主机；不一致时先问你怎么处理。
-  en: Sync settings and hosts between this computer and the cloud; when they differ, you choose what wins.
+  zh-CN: 按上方的自动同步策略，在本地与云端之间同步设置与主机。
+  en: Sync settings and hosts between this computer and the cloud using the policy above.
 settings.account.sync_config:
   zh-CN: 同步软件配置
   en: Sync software settings

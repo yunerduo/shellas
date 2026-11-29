@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md)
 
-每个版本一节，标题写成 `## [版本号]`，可以在后面加日期。每一节同时写中文（这里）和英文（[CHANGELOG.md](CHANGELOG.md)），在同一次提交里。发布流程（`.github/workflows/release.yml`）把英文版里与 tag 同版本的那一节原样作为 GitHub Release 的说明；官网的更新日志英文和日文页显示英文版，中文页显示这一份（Agree ShellAs 的更新对话框用「查看更新内容」打开官网的更新日志）。用 Markdown 书写，面向使用者。
+每个版本一节，标题写成 `## [版本号]`，可以在后面加日期。每一节同时写中文（这里）和英文（[CHANGELOG.md](CHANGELOG.md)），在同一次提交里。发版流程（`.github/workflows/package.yml`，详见 `docs/release.md`）会从中文版抽取对应版本一节写入更新清单、官网更新日志与客户端更新对话框。用 Markdown 书写，面向使用者。
 
 ## [0.1.28]
 

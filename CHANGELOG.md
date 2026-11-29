@@ -2,7 +2,7 @@
 
 [简体中文](CHANGELOG.zh.md)
 
-One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (Agree ShellAs’s update dialog opens it with What’s new). Written in Markdown, for users.
+One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/package.yml`, see `docs/release.md`) extracts the matching section from `CHANGELOG.zh.md` for the update manifest, the website changelog, and the in-app update dialog. Written in Markdown, for users.
 
 ## [0.1.28]
 

@@ -942,36 +942,37 @@ impl AccountStore {
                                                 Some(recovery_code.formatted()),
                                             )
                                         }
-                                        Err(AccountError::SyncKeyConflict(winner))
-                                            if winner.is_some() =>
-                                        {
-                                            let winner = (*winner).unwrap();
-                                            match cloud_sync::derive_key(
-                                                password.as_str(),
-                                                &winner.salt,
-                                            )
-                                            .and_then(|kek| {
-                                                cloud_sync::unwrap_dek(&kek, &winner.ciphertext)
-                                            }) {
-                                                Ok(winner_dek) => {
-                                                    let encoded = winner_dek.to_base64();
-                                                    let _ = dek_cache.set(
-                                                        &reply.user.username,
-                                                        encoded.as_str(),
-                                                    );
-                                                    reply.user.sync_key =
-                                                        ServerSyncKey::Set(winner);
-                                                    (UnlockOutcome::Unlocked(winner_dek), None)
+                                        Err(AccountError::SyncKeyConflict(winner_box)) => {
+                                            if let Some(winner) = *winner_box {
+                                                match cloud_sync::derive_key(
+                                                    password.as_str(),
+                                                    &winner.salt,
+                                                )
+                                                .and_then(|kek| {
+                                                    cloud_sync::unwrap_dek(&kek, &winner.ciphertext)
+                                                }) {
+                                                    Ok(winner_dek) => {
+                                                        let encoded = winner_dek.to_base64();
+                                                        let _ = dek_cache.set(
+                                                            &reply.user.username,
+                                                            encoded.as_str(),
+                                                        );
+                                                        reply.user.sync_key =
+                                                            ServerSyncKey::Set(winner);
+                                                        (UnlockOutcome::Unlocked(winner_dek), None)
+                                                    }
+                                                    Err(_) => {
+                                                        reply.user.sync_key =
+                                                            ServerSyncKey::Set(winner);
+                                                        let _ = service.report_sync_state(
+                                                            reply.token.as_str(),
+                                                            "needs_rewrap",
+                                                        );
+                                                        (UnlockOutcome::NeedsRewrap, None)
+                                                    }
                                                 }
-                                                Err(_) => {
-                                                    reply.user.sync_key =
-                                                        ServerSyncKey::Set(winner);
-                                                    let _ = service.report_sync_state(
-                                                        reply.token.as_str(),
-                                                        "needs_rewrap",
-                                                    );
-                                                    (UnlockOutcome::NeedsRewrap, None)
-                                                }
+                                            } else {
+                                                (UnlockOutcome::Unset, None)
                                             }
                                         }
                                         Err(_) => (UnlockOutcome::Unset, None),
@@ -2821,7 +2822,7 @@ impl AccountStore {
             profile.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
         }
         if let Some((_, first_err)) = failures.first() {
-            self.last_sync_error = Some(format!("{first_err:?}"));
+            self.last_sync_error = Some(super::upload_error(first_err).to_string());
         }
         for (kind, error) in failures {
             self.record_outcome(UploadOutcome::Failed { kind, error });
@@ -2926,7 +2927,7 @@ impl AccountStore {
                 self.finish_upload(cx);
             }
             Err(error) => {
-                self.last_sync_error = Some(format!("{error:?}"));
+                self.last_sync_error = Some(super::upload_error(&error).to_string());
                 // A version conflict here means another device wrote between
                 // the comparison and this upload; the next sync compares
                 // again and asks once.
