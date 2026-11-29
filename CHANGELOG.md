@@ -4,6 +4,18 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (Agree ShellAs’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.28]
+
+### Improved
+
+- Cloud sync is now enabled by default with Merge changes after registering or signing in for the first time, with no extra password prompt to create the sync key and recovery code; the recovery code prompt clarifies that it is only needed when forgetting and resetting your login password.
+- Background cloud sync now runs quietly: only the first sync after sign-in notifies on success, while subsequent automatic edits sync silently unless you click Sync now or an error occurs; the last synced timestamp is formatted in local date and time.
+- Clicking Hide sidebar in the top-left title bar now smoothly slides left to collapse the Hosts, Forwards, and Credentials buttons into the Show sidebar button and expands them back when reopened; top-right toolbar buttons are now square and full title-bar height to align with the window controls.
+
+### Fixed
+
+- Fixed a race where rapid consecutive edits to settings or hosts could be reverted by an in-flight cloud merge using a stale local snapshot.
+
 ## [0.1.27]
 
 ### New
