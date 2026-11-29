@@ -185,6 +185,7 @@ cargo run
 - [使用手册](docs/manual.zh.md)：每个功能的详细说明和快捷键
 - [开发与测试](docs/development.md)：构建、测试和数据目录
 - [发版手册](docs/release.md)：客户端怎么打包、签名、发布，更新日志怎么写；后端与官网的发版见服务端仓库的 `docs/release-ops-manual.zh.md`
+- [发版链路问题单](docs/release-issues.zh.md)：已知问题、证据、修法与验收标准，派工用
 - 官网与后台代码在独立私有仓库
 - [更新日志](CHANGELOG.zh.md)
 
