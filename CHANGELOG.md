@@ -8,13 +8,11 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 
 ### Improved
 
-- Cloud sync is now enabled by default with Merge changes after registering or signing in for the first time, with no extra password prompt to create the sync key and recovery code; the recovery code prompt clarifies that it is only needed when forgetting and resetting your login password.
-- Background cloud sync now runs quietly: only the first sync after sign-in notifies on success, while subsequent automatic edits sync silently unless you click Sync now or an error occurs; the last synced timestamp is formatted in local date and time.
-- Clicking Hide sidebar in the top-left title bar now smoothly slides left to collapse the Hosts, Forwards, and Credentials buttons into the Show sidebar button and expands them back when reopened; top-right toolbar buttons are now square and full title-bar height to align with the window controls.
+- Refined interface logic and layout.
 
 ### Fixed
 
-- Fixed a race where rapid consecutive edits to settings or hosts could be reverted by an in-flight cloud merge using a stale local snapshot.
+- Fixed some known issues.
 
 ## [0.1.27]
 
