@@ -1682,11 +1682,23 @@ fn the_sidebar_toggle_sits_beside_the_list_switch(cx: &mut TestAppContext) {
     // The dock widened; the switch and its toggle did not move.
     assert_eq!(resized.left(), opened.left());
 
+    let hosts_left = in_frame(cx, handle, |window, _| {
+        window.find("show-hosts").bounds().left()
+    });
     in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    std::thread::sleep(std::time::Duration::from_millis(220));
     in_frame(cx, handle, |window, cx| {
         let button = window.find("toggle-hosts");
         assert_eq!(button.label(), Some("显示侧栏"));
-        assert_eq!(button.bounds().left(), resized.left());
+        assert!(
+            (button.bounds().left() - hosts_left).abs() <= px(1.),
+            "hidden toggle {:?} should sit at show-hosts left {:?}",
+            button.bounds(),
+            hosts_left
+        );
+        assert!(window.try_find("show-hosts").is_none());
+        assert!(window.try_find("show-forwards").is_none());
+        assert!(window.try_find("show-credentials").is_none());
         assert!(
             !workspace
                 .read(cx)
@@ -1696,6 +1708,7 @@ fn the_sidebar_toggle_sits_beside_the_list_switch(cx: &mut TestAppContext) {
         );
         window.click("toggle-hosts", cx);
     });
+    std::thread::sleep(std::time::Duration::from_millis(220));
     aligned(cx);
     for font_size in [12., 20., 16.] {
         cx.update(|cx| {

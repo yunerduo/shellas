@@ -281,6 +281,18 @@ pub struct Workspace {
     cloud_sync_digest: Option<String>,
     /// The debounce of an automatic sync: a burst of changes syncs once.
     cloud_sync_timer: Option<Task<()>>,
+    /// True while applying cloud/merged documents into local stores so the
+    /// resulting store notifications do not re-trigger another sync.
+    applying_cloud_sync: bool,
+    /// True when local edits occurred while a sync/upload was in flight; once
+    /// the current sync finishes, a fresh sync runs from the latest local state.
+    cloud_sync_dirty: bool,
+    /// Whether the first successful sync after sign-in has already shown a
+    /// toast notification; subsequent background syncs stay silent.
+    cloud_sync_notified_this_session: bool,
+    /// True when the user explicitly clicked 「立即同步」 so the result is
+    /// always announced.
+    cloud_sync_manual_requested: bool,
     /// 同步. Without services in UI tests, so it never reaches a folder
     /// unless a test hands it a store.
     pub(super) sync: Entity<SyncService>,
@@ -844,6 +856,10 @@ impl Workspace {
             pending_rollback: None,
             cloud_sync_digest: None,
             cloud_sync_timer: None,
+            applying_cloud_sync: false,
+            cloud_sync_dirty: false,
+            cloud_sync_notified_this_session: false,
+            cloud_sync_manual_requested: false,
             sync,
             analytics: None,
             local_terminal_provider,
@@ -1796,6 +1812,11 @@ impl Workspace {
     }
 
     fn on_sign_out_account(&mut self, _: &SignOutAccount, _: &mut Window, cx: &mut Context<Self>) {
+        self.startup_cloud_sync = false;
+        self.cloud_sync_notified_this_session = false;
+        self.cloud_sync_manual_requested = false;
+        self.cloud_sync_dirty = false;
+        self.cloud_sync_timer = None;
         self.account.update(cx, |account, cx| account.sign_out(cx));
     }
 
@@ -1893,6 +1914,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cloud_sync_manual_requested = true;
         self.start_cloud_sync(window, cx);
     }
 
@@ -1902,10 +1924,14 @@ impl Workspace {
     fn start_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.cloud_documents(cx) {
             Ok((settings, hosts)) => {
+                self.cloud_sync_dirty = false;
                 self.account
                     .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
             }
-            Err(error) => window.push_notification(Notification::error(error), cx),
+            Err(error) => {
+                self.cloud_sync_manual_requested = false;
+                window.push_notification(Notification::error(error), cx);
+            }
         }
     }
 
@@ -1920,6 +1946,14 @@ impl Workspace {
         if self.account.read(cx).decision().is_some() {
             return;
         }
+        // If a sync or upload is already in flight, do not enqueue stale
+        // bytes right now — mark dirty so a fresh sync runs from the latest
+        // local state once the in-flight operation finishes.
+        if self.account.read(cx).is_sync_busy() {
+            self.cloud_sync_dirty = true;
+            return;
+        }
+        self.cloud_sync_dirty = false;
         if let Ok((settings, hosts)) = self.cloud_documents(cx) {
             self.account
                 .update(cx, |account, cx| account.sync_now(settings, hosts, cx));
@@ -1942,10 +1976,22 @@ impl Workspace {
         Ok((settings, hosts))
     }
 
+    fn refresh_cloud_sync_digest(&mut self, cx: &App) {
+        if let Ok((settings, hosts)) = self.cloud_documents(cx) {
+            let mut joined = settings.unwrap_or_default();
+            joined.push(0x1f);
+            joined.extend_from_slice(&hosts);
+            self.cloud_sync_digest = Some(cloud_sync::sha256_hex(&joined));
+        }
+    }
+
     /// A local change, with 同步设置与主机 on: the cloud copy follows within
     /// a moment instead of waiting for 立即同步. Only a change that alters
     /// one of the documents counts, and a burst of changes syncs once.
     fn note_cloud_change(&mut self, cx: &mut Context<Self>) {
+        if self.applying_cloud_sync {
+            return;
+        }
         if !self.account.read(cx).snapshot().cloud_sync {
             return;
         }
@@ -2132,52 +2178,69 @@ impl Workspace {
                 if outcomes.is_empty() {
                     return;
                 }
-                let lines: Vec<String> = outcomes
-                    .iter()
-                    .map(|outcome| {
-                        let what = match outcome.kind() {
-                            SyncKind::Settings => t!("account.kind.settings"),
-                            SyncKind::Hosts => t!("account.kind.hosts"),
-                        };
-                        let state = match outcome {
-                            UploadOutcome::Uploaded(_) => t!("account.notify.upload.ok"),
-                            UploadOutcome::Failed { error, .. } => {
-                                t!("account.notify.upload.failed", error = upload_error(error))
-                            }
-                        };
-                        t!("account.notify.upload.item", kind = what, state = state).to_string()
-                    })
-                    .collect();
                 let uploaded = outcomes
                     .iter()
                     .filter(|outcome| matches!(outcome, UploadOutcome::Uploaded(_)))
                     .count();
-                let body = match lines.as_slice() {
-                    [first, second] => t!(
-                        "account.notify.upload.join",
-                        first = first.clone(),
-                        second = second.clone()
-                    )
-                    .to_string(),
-                    lines => lines.concat(),
-                };
-                let notification = if uploaded == outcomes.len() {
-                    Notification::success(body)
-                } else if uploaded == 0 {
-                    Notification::error(body)
-                } else {
-                    Notification::warning(body)
-                };
-                window.push_notification(notification.title(t!("account.notify.uploaded")), cx);
+                let all_ok = uploaded == outcomes.len();
+                let should_notify = !all_ok
+                    || self.cloud_sync_manual_requested
+                    || !self.cloud_sync_notified_this_session;
+                self.cloud_sync_manual_requested = false;
+                if all_ok {
+                    self.cloud_sync_notified_this_session = true;
+                }
+                if should_notify {
+                    let lines: Vec<String> = outcomes
+                        .iter()
+                        .map(|outcome| {
+                            let what = match outcome.kind() {
+                                SyncKind::Settings => t!("account.kind.settings"),
+                                SyncKind::Hosts => t!("account.kind.hosts"),
+                            };
+                            let state = match outcome {
+                                UploadOutcome::Uploaded(_) => t!("account.notify.upload.ok"),
+                                UploadOutcome::Failed { error, .. } => {
+                                    t!("account.notify.upload.failed", error = upload_error(error))
+                                }
+                            };
+                            t!("account.notify.upload.item", kind = what, state = state).to_string()
+                        })
+                        .collect();
+                    let body = match lines.as_slice() {
+                        [first, second] => t!(
+                            "account.notify.upload.join",
+                            first = first.clone(),
+                            second = second.clone()
+                        )
+                        .to_string(),
+                        lines => lines.concat(),
+                    };
+                    let notification = if all_ok {
+                        Notification::success(body)
+                    } else if uploaded == 0 {
+                        Notification::error(body)
+                    } else {
+                        Notification::warning(body)
+                    };
+                    window.push_notification(notification.title(t!("account.notify.uploaded")), cx);
+                }
+                if self.cloud_sync_dirty {
+                    self.start_cloud_sync_quiet(cx);
+                }
             }
             AccountEvent::CloudFailed(error) => {
+                self.cloud_sync_manual_requested = false;
                 window.push_notification(Notification::error(upload_error(error)), cx);
             }
             AccountEvent::CloudDecisionReady(decision) => {
                 self.on_cloud_decision(decision, window, cx);
             }
             AccountEvent::CloudAdopted { settings, hosts } => {
-                self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), window, cx);
+                self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), false, window, cx);
+                if self.cloud_sync_dirty {
+                    self.start_cloud_sync_quiet(cx);
+                }
             }
             AccountEvent::SignedIn => {
                 // One sync per launch. With cloud sync off the switch is
@@ -2193,6 +2256,11 @@ impl Workspace {
             // 改密码 signs this computer out; 改邮箱 keeps it signed in. The
             // dialogs have already closed, so the outcome is said here.
             AccountEvent::PasswordChanged => {
+                self.startup_cloud_sync = false;
+                self.cloud_sync_notified_this_session = false;
+                self.cloud_sync_manual_requested = false;
+                self.cloud_sync_dirty = false;
+                self.cloud_sync_timer = None;
                 window.push_notification(
                     Notification::success(t!("account.notify.password_changed")),
                     cx,
@@ -2248,7 +2316,7 @@ impl Workspace {
         let policy = self.account.read(cx).snapshot().auto_sync;
         if policy != crate::account::AutoSync::Ask && !decision.unreadable() {
             match policy {
-                crate::account::AutoSync::Merge => self.merge_decision(decision, window, cx),
+                crate::account::AutoSync::Merge => self.merge_decision(decision, false, window, cx),
                 _ => self
                     .account
                     .update(cx, |account, cx| account.overwrite_decision(cx)),
@@ -2380,7 +2448,7 @@ impl Workspace {
             );
             return;
         }
-        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), window, cx) {
+        if !self.apply_cloud_copy(settings.as_deref(), hosts.as_deref(), true, window, cx) {
             return;
         }
         self.account
@@ -2399,15 +2467,16 @@ impl Workspace {
         let Some(decision) = self.account.read(cx).decision().cloned() else {
             return;
         };
-        self.merge_decision(&decision, window, cx);
+        self.merge_decision(&decision, true, window, cx);
     }
 
-    /// 合并差异 in full: both documents merged item by item, the merged
-    /// copies put on this computer, and what came out sent back up over the
-    /// versions this sync compared with.
+    /// 合并差异 in full: both documents merged item by item against the
+    /// current live local state (never a stale pre-request snapshot), put on
+    /// this computer, and sent back up over the versions this sync compared with.
     fn merge_decision(
         &mut self,
         decision: &crate::account::CloudDecision,
+        explicit_user_action: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2428,7 +2497,15 @@ impl Workspace {
             );
             return;
         }
-        let merged_settings = match (&cloud_settings, &decision.local_settings) {
+        // Re-read the live local documents so edits made while the sync
+        // request was in flight are never reverted by a stale snapshot.
+        let (live_settings, live_hosts) = self.cloud_documents(cx).unwrap_or_else(|_| {
+            (
+                decision.local_settings.clone(),
+                decision.local_hosts.clone(),
+            )
+        });
+        let merged_settings = match (&cloud_settings, &live_settings) {
             (Some(cloud), Some(local)) => {
                 match cloud_sync::merge_settings_documents(local, cloud) {
                     Ok(merged) => Some(merged),
@@ -2445,26 +2522,37 @@ impl Workspace {
             (None, None) => None,
         };
         let merged_hosts = match &cloud_hosts {
-            Some(cloud) => match cloud_sync::merge_hosts_documents(&decision.local_hosts, cloud) {
+            Some(cloud) => match cloud_sync::merge_hosts_documents(&live_hosts, cloud) {
                 Ok(merged) => merged,
                 Err(error) => {
                     window.push_notification(Notification::error(error), cx);
                     return;
                 }
             },
-            None => decision.local_hosts.clone(),
+            None => live_hosts,
         };
-        if let Some(bytes) = merged_settings.as_deref()
-            && let Err(error) = self.apply_settings_bytes(bytes, cx)
-        {
+        self.applying_cloud_sync = true;
+        let apply_result = (|| -> Result<(), SharedString> {
+            if let Some(bytes) = merged_settings.as_deref() {
+                self.apply_settings_bytes(bytes, cx)?;
+            }
+            self.apply_merged_hosts_bytes(&merged_hosts, cx)?;
+            Ok(())
+        })();
+        self.applying_cloud_sync = false;
+        if let Err(error) = apply_result {
             window.push_notification(Notification::error(error), cx);
             return;
         }
-        if let Err(error) = self.apply_merged_hosts_bytes(&merged_hosts, cx) {
-            window.push_notification(Notification::error(error), cx);
-            return;
+        self.refresh_cloud_sync_digest(cx);
+        let should_notify = explicit_user_action
+            || self.cloud_sync_manual_requested
+            || !self.cloud_sync_notified_this_session;
+        self.cloud_sync_notified_this_session = true;
+        self.cloud_sync_manual_requested = false;
+        if should_notify {
+            window.push_notification(Notification::success(t!("account.notify.cloud_merged")), cx);
         }
-        window.push_notification(Notification::success(t!("account.notify.cloud_merged")), cx);
         self.account.update(cx, |account, cx| {
             account.upload_merged(merged_settings, merged_hosts, cx)
         });
@@ -2524,25 +2612,37 @@ impl Workspace {
         &mut self,
         settings: Option<&[u8]>,
         hosts: Option<&[u8]>,
+        explicit_user_action: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(bytes) = settings
-            && let Err(error) = self.apply_settings_bytes(bytes, cx)
-        {
+        self.applying_cloud_sync = true;
+        let apply_result = (|| -> Result<(), SharedString> {
+            if let Some(bytes) = settings {
+                self.apply_settings_bytes(bytes, cx)?;
+            }
+            if let Some(bytes) = hosts {
+                self.replace_hosts_bytes(bytes, cx)?;
+            }
+            Ok(())
+        })();
+        self.applying_cloud_sync = false;
+        if let Err(error) = apply_result {
             window.push_notification(Notification::error(error), cx);
             return false;
         }
-        if let Some(bytes) = hosts
-            && let Err(error) = self.replace_hosts_bytes(bytes, cx)
-        {
-            window.push_notification(Notification::error(error), cx);
-            return false;
+        self.refresh_cloud_sync_digest(cx);
+        let should_notify = explicit_user_action
+            || self.cloud_sync_manual_requested
+            || !self.cloud_sync_notified_this_session;
+        self.cloud_sync_notified_this_session = true;
+        self.cloud_sync_manual_requested = false;
+        if should_notify {
+            window.push_notification(
+                Notification::success(t!("account.notify.cloud_applied")),
+                cx,
+            );
         }
-        window.push_notification(
-            Notification::success(t!("account.notify.cloud_applied")),
-            cx,
-        );
         true
     }
 
@@ -4368,6 +4468,9 @@ impl Render for Workspace {
             _ => WorkspaceStatus::Host(None, None),
         };
         let sidebar = self.sidebar_showing(cx);
+        let switch_progress = self
+            .switch_end
+            .sample(sidebar.is_some(), window, cx.entity_id());
         let running_forwards = self.forwards.read(cx).active_count();
         let tool = self.tool_showing(cx);
         let offered_tools = self.offered_tools(cx);
@@ -4586,6 +4689,7 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .child(render_title_bar(
                 sidebar,
+                switch_progress,
                 running_forwards,
                 self.updater.read(cx).snapshot().badge(),
                 &self.account.read(cx).snapshot(),
@@ -4597,7 +4701,9 @@ impl Render for Workspace {
             ))
             .child(render_sidebar_toggle(
                 sidebar.is_some(),
+                switch_progress,
                 &self.switch_end,
+                window,
                 &self.focus_handle,
             ))
             .child(

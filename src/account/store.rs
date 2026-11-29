@@ -888,10 +888,10 @@ impl AccountStore {
         let request_username = username.trim().to_string();
         let dek_cache = self.dek_cache.clone();
         cx.spawn(async move |this, cx| {
-            let (result, unlock) = cx
+            let (result, unlock, issued_recovery) = cx
                 .background_spawn(async move {
-                    let result = service.login(&request_username, password.as_str());
-                    let unlock = match &result {
+                    let mut result = service.login(&request_username, password.as_str());
+                    let (unlock, issued_recovery) = match &mut result {
                         Ok(reply) => match &reply.user.sync_key {
                             ServerSyncKey::Set(sync_key) => {
                                 match cloud_sync::derive_key(password.as_str(), &sync_key.salt)
@@ -902,39 +902,105 @@ impl AccountStore {
                                         let encoded = dek.to_base64();
                                         let _ =
                                             dek_cache.set(&reply.user.username, encoded.as_str());
-                                        UnlockOutcome::Unlocked(dek)
+                                        (UnlockOutcome::Unlocked(dek), None)
                                     }
                                     Err(_) => {
                                         let _ = service.report_sync_state(
                                             reply.token.as_str(),
                                             "needs_rewrap",
                                         );
-                                        UnlockOutcome::NeedsRewrap
+                                        (UnlockOutcome::NeedsRewrap, None)
                                     }
                                 }
                             }
-                            ServerSyncKey::Unset => UnlockOutcome::Unset,
+                            ServerSyncKey::Unset => {
+                                // First sign-in on an account without a DEK yet (e.g. admin-created
+                                // or cleared account): if there are no legacy crypto=1 documents
+                                // requiring migration, create the DEK + recovery code right away
+                                // with the login password just entered — no second password prompt.
+                                let has_legacy_v1 = service
+                                    .list_documents(reply.token.as_str())
+                                    .map(|docs| docs.iter().any(|doc| doc.crypto == 1))
+                                    .unwrap_or(true);
+                                if !has_legacy_v1
+                                    && reply.user.sync_enabled
+                                    && let Ok((dek, recovery_code, sync_key_upload)) =
+                                        build_fresh_sync_key(password.as_str())
+                                {
+                                    let req = SyncKeyRequest::Create {
+                                        expect_dek_version: 0,
+                                        sync_key: sync_key_upload,
+                                    };
+                                    match service.put_sync_key(reply.token.as_str(), &req) {
+                                        Ok(created_key) => {
+                                            reply.user.sync_key = ServerSyncKey::Set(created_key);
+                                            let encoded = dek.to_base64();
+                                            let _ = dek_cache
+                                                .set(&reply.user.username, encoded.as_str());
+                                            (
+                                                UnlockOutcome::Unlocked(dek),
+                                                Some(recovery_code.formatted()),
+                                            )
+                                        }
+                                        Err(AccountError::SyncKeyConflict(winner))
+                                            if winner.is_some() =>
+                                        {
+                                            let winner = (*winner).unwrap();
+                                            match cloud_sync::derive_key(
+                                                password.as_str(),
+                                                &winner.salt,
+                                            )
+                                            .and_then(|kek| {
+                                                cloud_sync::unwrap_dek(&kek, &winner.ciphertext)
+                                            }) {
+                                                Ok(winner_dek) => {
+                                                    let encoded = winner_dek.to_base64();
+                                                    let _ = dek_cache.set(
+                                                        &reply.user.username,
+                                                        encoded.as_str(),
+                                                    );
+                                                    reply.user.sync_key =
+                                                        ServerSyncKey::Set(winner);
+                                                    (UnlockOutcome::Unlocked(winner_dek), None)
+                                                }
+                                                Err(_) => {
+                                                    reply.user.sync_key =
+                                                        ServerSyncKey::Set(winner);
+                                                    let _ = service.report_sync_state(
+                                                        reply.token.as_str(),
+                                                        "needs_rewrap",
+                                                    );
+                                                    (UnlockOutcome::NeedsRewrap, None)
+                                                }
+                                            }
+                                        }
+                                        Err(_) => (UnlockOutcome::Unset, None),
+                                    }
+                                } else {
+                                    (UnlockOutcome::Unset, None)
+                                }
+                            }
                             ServerSyncKey::Unsupported => {
                                 if !reply.user.sync_salt.is_empty() {
                                     match cloud_sync::derive_key(
                                         password.as_str(),
                                         &reply.user.sync_salt,
                                     ) {
-                                        Ok(key) => UnlockOutcome::Legacy(key),
-                                        Err(_) => UnlockOutcome::Locked,
+                                        Ok(key) => (UnlockOutcome::Legacy(key), None),
+                                        Err(_) => (UnlockOutcome::Locked, None),
                                     }
                                 } else {
-                                    UnlockOutcome::Locked
+                                    (UnlockOutcome::Locked, None)
                                 }
                             }
                         },
-                        Err(_) => UnlockOutcome::Locked,
+                        Err(_) => (UnlockOutcome::Locked, None),
                     };
-                    (result, unlock)
+                    (result, unlock, issued_recovery)
                 })
                 .await;
             this.update(cx, |store, cx| {
-                store.apply_auth(result, true, unlock, None, cx)
+                store.apply_auth(result, true, unlock, issued_recovery, cx)
             })
             .ok();
         })
@@ -2426,6 +2492,11 @@ impl AccountStore {
         self.persist(cx);
         self.refresh_email_avatar(cx);
         cx.notify();
+    }
+
+    /// Whether a cloud sync comparison or upload is currently in flight.
+    pub fn is_sync_busy(&self) -> bool {
+        self.syncing || self.uploading || !self.pending.is_empty()
     }
 
     /// Start one cloud sync: compare both documents with the cloud, push

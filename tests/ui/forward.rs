@@ -87,14 +87,17 @@ async fn the_title_bar_switches_the_sidebar_between_hosts_and_forwards(cx: &mut 
         assert_eq!(window.find("forward-search").focused(), Some(true));
     });
 
-    // Hidden, the sidebar marks neither; picking a list brings it back.
+    // Hidden, the sidebar collapses the list switch into the show-sidebar
+    // button; clicking show-sidebar brings the sidebar back and reveals the
+    // list switch again.
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(Box::new(ToggleHostPanel), cx);
     });
     assert!(!showing(cx, "forward-search"));
-    in_frame(cx, handle, |window, _| {
-        assert_eq!(window.find("show-forwards").checked(), Some(false));
+    in_frame(cx, handle, |window, cx| {
+        window.click("toggle-hosts", cx);
     });
+    std::thread::sleep(std::time::Duration::from_millis(220));
     in_frame(cx, handle, |window, cx| window.click("show-hosts", cx));
     assert!(showing(cx, "host-search"));
     assert!(!showing(cx, "forward-search"));

@@ -523,8 +523,8 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
             (
                 snapshot
                     .last_sync_at
-                    .clone()
-                    .map(|at| t!("settings.account.last_sync", at = at))
+                    .as_deref()
+                    .map(|at| t!("settings.account.last_sync", at = format_last_sync_at(at)))
                     .unwrap_or_else(|| t!("settings.account.never_synced")),
                 theme.muted_foreground,
             )
@@ -759,4 +759,35 @@ pub fn open_nickname_dialog(account: Entity<AccountStore>, window: &mut Window, 
                 })
         }
     });
+}
+
+/// Format an RFC 3339 timestamp (`last_sync_at`) into local `YYYY-MM-DD HH:MM:SS`
+/// for display. Falls back to the raw string if parsing fails.
+fn format_last_sync_at(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_last_sync_at;
+
+    #[test]
+    fn format_last_sync_at_strips_subseconds_and_offset() {
+        let formatted = format_last_sync_at("2026-11-28T13:45:12.384920100+00:00");
+        assert_eq!(formatted.len(), 19);
+        assert_eq!(&formatted[4..5], "-");
+        assert_eq!(&formatted[7..8], "-");
+        assert_eq!(&formatted[10..11], " ");
+        assert_eq!(&formatted[13..14], ":");
+        assert_eq!(&formatted[16..17], ":");
+        assert!(!formatted.contains('T'));
+        assert!(!formatted.contains('.'));
+        assert_eq!(format_last_sync_at("not-a-date"), "not-a-date");
+    }
 }

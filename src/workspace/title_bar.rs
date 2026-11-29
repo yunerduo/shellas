@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use gpui_kit::base::animation::ease_in_out_cubic;
 use gpui_kit::base::{GlobalState, TextSelection};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
@@ -39,6 +41,7 @@ use super::sidebar::SidebarMode;
 #[allow(clippy::too_many_arguments)]
 pub fn render_title_bar(
     sidebar: Option<SidebarMode>,
+    switch_progress: f32,
     forwards: usize,
     update: Option<UpdateBadge>,
     account: &AccountSnapshot,
@@ -85,7 +88,11 @@ pub fn render_title_bar(
             .clone()
             .map(|path| Avatar::new().src(path).small())
             .unwrap_or_else(|| Avatar::new().name(account.initial.clone()).small());
-        let trigger = Button::new("account-button").ghost().child(picture);
+        let trigger = Button::new("account-button")
+            .ghost()
+            .rounded_none()
+            .h(TITLE_BAR_HEIGHT)
+            .child(picture);
         match account_label {
             Some(label) => trigger.accessibility_label(label.clone()).child(
                 div()
@@ -100,6 +107,8 @@ pub fn render_title_bar(
     } else {
         Button::new("account-button")
             .ghost()
+            .rounded_none()
+            .h(TITLE_BAR_HEIGHT)
             .icon(CatalogIcon::CircleUser)
             .label(t!("account.sign_in"))
     };
@@ -133,85 +142,98 @@ pub fn render_title_bar(
                                     .child(crate::app::WINDOW_TITLE),
                             )
                         })
-                        .child(
-                            // Which list the sidebar shows. The choice stays marked
-                            // while that list is up, and a hidden sidebar marks none.
-                            div()
-                                .relative()
-                                .on_mouse_down(MouseButton::Left, no_drag)
-                                .child(switch_end.measure(view))
-                                .child(
-                                    ButtonGroup::new("sidebar-mode")
-                                        .ghost()
-                                        .small()
-                                        .child(
-                                            Button::new("show-hosts")
-                                                .icon(CatalogIcon::Server)
-                                                .tooltip(t!("workspace.title_bar.hosts"))
-                                                .accessibility_label(t!(
-                                                    "workspace.title_bar.hosts"
-                                                ))
-                                                .selected(sidebar == Some(SidebarMode::Hosts)),
-                                        )
-                                        .child(
-                                            Button::new("show-forwards")
-                                                .icon(CatalogIcon::ArrowLeftRight)
-                                                .tooltip(t!("workspace.title_bar.forwards"))
-                                                .selected(sidebar == Some(SidebarMode::Forwards))
-                                                // Forwards run whether or not their list
-                                                // is showing, so the count is said here.
-                                                .map(|button| match forwards {
-                                                    0 => button.accessibility_label(t!(
-                                                        "workspace.title_bar.forwards"
+                        .child({
+                            // Which list the sidebar shows. When the sidebar hides, the toggle
+                            // button glides left and eats these three buttons; when it reopens,
+                            // the toggle glides right and reveals them again.
+                            let full_width = switch_end.width();
+                            let measure_width = switch_progress >= 1.0;
+                            if switch_progress <= 0.0 {
+                                div()
+                                    .relative()
+                                    .w_0()
+                                    .h_full()
+                                    .child(switch_end.measure(view, false))
+                            } else {
+                                let group = ButtonGroup::new("sidebar-mode")
+                                    .ghost()
+                                    .small()
+                                    .child(
+                                        Button::new("show-hosts")
+                                            .icon(CatalogIcon::Server)
+                                            .tooltip(t!("workspace.title_bar.hosts"))
+                                            .accessibility_label(t!("workspace.title_bar.hosts"))
+                                            .selected(sidebar == Some(SidebarMode::Hosts)),
+                                    )
+                                    .child(
+                                        Button::new("show-forwards")
+                                            .icon(CatalogIcon::ArrowLeftRight)
+                                            .tooltip(t!("workspace.title_bar.forwards"))
+                                            .selected(sidebar == Some(SidebarMode::Forwards))
+                                            // Forwards run whether or not their list
+                                            // is showing, so the count is said here.
+                                            .map(|button| match forwards {
+                                                0 => button.accessibility_label(t!(
+                                                    "workspace.title_bar.forwards"
+                                                )),
+                                                running => button
+                                                    .label(running.to_string())
+                                                    .accessibility_label(t!(
+                                                        "workspace.title_bar.forwards_running",
+                                                        count = running
                                                     )),
-                                                    running => button
-                                                        .label(running.to_string())
-                                                        .accessibility_label(t!(
-                                                            "workspace.title_bar.forwards_running",
-                                                            count = running
-                                                        )),
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("show-credentials")
-                                                .icon(CatalogIcon::KeyRound)
-                                                .tooltip(t!("workspace.title_bar.credentials"))
-                                                .accessibility_label(t!(
-                                                    "workspace.title_bar.credentials"
-                                                ))
-                                                .selected(
-                                                    sidebar == Some(SidebarMode::Credentials),
-                                                ),
-                                        )
-                                        .on_click(move |picked: &Vec<usize>, window, cx| {
-                                            match picked.first() {
-                                                Some(0) => {
-                                                    mode.dispatch_action(&ShowHosts, window, cx)
-                                                }
-                                                Some(1) => {
-                                                    mode.dispatch_action(&ShowForwards, window, cx)
-                                                }
-                                                Some(2) => mode.dispatch_action(
-                                                    &ShowCredentials,
-                                                    window,
-                                                    cx,
-                                                ),
-                                                _ => {}
-                                            }
-                                        }),
-                                ),
-                        ),
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("show-credentials")
+                                            .icon(CatalogIcon::KeyRound)
+                                            .tooltip(t!("workspace.title_bar.credentials"))
+                                            .accessibility_label(t!(
+                                                "workspace.title_bar.credentials"
+                                            ))
+                                            .selected(sidebar == Some(SidebarMode::Credentials)),
+                                    )
+                                    .on_click(move |picked: &Vec<usize>, window, cx| match picked
+                                        .first()
+                                    {
+                                        Some(0) => mode.dispatch_action(&ShowHosts, window, cx),
+                                        Some(1) => mode.dispatch_action(&ShowForwards, window, cx),
+                                        Some(2) => {
+                                            mode.dispatch_action(&ShowCredentials, window, cx)
+                                        }
+                                        _ => {}
+                                    });
+                                let mut slot = div()
+                                    .relative()
+                                    .on_mouse_down(MouseButton::Left, no_drag)
+                                    .child(switch_end.measure(view, measure_width));
+                                if switch_progress < 1.0 && full_width > px(0.) {
+                                    slot = slot.child(
+                                        div()
+                                            .overflow_hidden()
+                                            .w(full_width * switch_progress)
+                                            .opacity(switch_progress)
+                                            .child(div().flex_shrink_0().child(group)),
+                                    );
+                                } else {
+                                    slot = slot.child(group);
+                                }
+                                slot
+                            }
+                        }),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
+                        .h(TITLE_BAR_HEIGHT)
+                        .items_center()
                         .justify_end()
-                        .px_2()
-                        .gap_1()
                         .on_mouse_down(MouseButton::Left, no_drag)
                         .child(
                             Button::new("title-quick-connect")
                                 .ghost()
+                                .rounded_none()
+                                .h(TITLE_BAR_HEIGHT)
                                 .icon(IconName::Search)
                                 .tooltip(t!("workspace.title_bar.quick_connect"))
                                 .accessibility_label(t!("workspace.title_bar.quick_connect"))
@@ -224,6 +246,8 @@ pub fn render_title_bar(
                             // quick way in, to a host that is not saved.
                             Button::new("temporary-connection")
                                 .ghost()
+                                .rounded_none()
+                                .h(TITLE_BAR_HEIGHT)
                                 .icon(CatalogIcon::Zap)
                                 .accessibility_label(t!("workspace.title_bar.temporary_connection"))
                                 .tooltip(t!("workspace.title_bar.temporary_connection_tooltip"))
@@ -234,6 +258,8 @@ pub fn render_title_bar(
                         .child(
                             Button::new("new-local-terminal")
                                 .ghost()
+                                .rounded_none()
+                                .h(TITLE_BAR_HEIGHT)
                                 .icon(CatalogIcon::Terminal)
                                 .accessibility_label(t!("workspace.title_bar.local_terminal"))
                                 .tooltip_with_action(
@@ -247,28 +273,34 @@ pub fn render_title_bar(
                         )
                         .children(update.map(|update| {
                             // The one coloured button up here, in the colour of
-                            // what it says: the only sign that an update waits.
-                            Button::new("update-available")
-                                .custom(tinted(
-                                    if update.trouble {
-                                        cx.theme().warning
-                                    } else {
-                                        cx.theme().success
-                                    },
-                                    cx,
-                                ))
-                                .icon(CatalogIcon::CircleArrowUp)
-                                .tooltip(update.label.clone())
-                                .accessibility_label(update.label)
-                                .on_click(move |_, window, cx| {
-                                    show_update.dispatch_action(&ShowUpdate, window, cx)
-                                })
+                            // what it says: kept compact with breathing room so
+                            // it reads lightly next to the square chrome buttons.
+                            div().px_1().child(
+                                Button::new("update-available")
+                                    .custom(tinted(
+                                        if update.trouble {
+                                            cx.theme().warning
+                                        } else {
+                                            cx.theme().success
+                                        },
+                                        cx,
+                                    ))
+                                    .small()
+                                    .icon(CatalogIcon::CircleArrowUp)
+                                    .tooltip(update.label.clone())
+                                    .accessibility_label(update.label)
+                                    .on_click(move |_, window, cx| {
+                                        show_update.dispatch_action(&ShowUpdate, window, cx)
+                                    }),
+                            )
                         }))
                         .child(
                             // 设置 and the optional account live in the corner,
                             // where the window-level commands are.
                             Button::new("open-settings")
                                 .ghost()
+                                .rounded_none()
+                                .h(TITLE_BAR_HEIGHT)
                                 .icon(CatalogIcon::Settings)
                                 .label(t!("workspace.sidebar.settings"))
                                 .tooltip_with_action(
@@ -299,6 +331,8 @@ pub fn render_title_bar(
                         .child(
                             Button::new("theme-toggle")
                                 .ghost()
+                                .rounded_none()
+                                .h(TITLE_BAR_HEIGHT)
                                 .icon(if dark { IconName::Sun } else { IconName::Moon })
                                 .tooltip(if dark {
                                     t!("workspace.title_bar.to_light")
@@ -356,20 +390,113 @@ fn render_selection_frame_guard() -> impl IntoElement {
     .size_full()
 }
 
-/// Where the title bar's list switch ends, as the last frame drew it: past
-/// a narrow sidebar's edge on macOS, after the window buttons.
+const SIDEBAR_TOGGLE_DURATION: Duration = Duration::from_millis(180);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct SwitchGeometry {
+    left: Pixels,
+    width: Pixels,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SidebarMotion {
+    last_open: Option<bool>,
+    from: f32,
+    to: f32,
+    started_at: Option<Instant>,
+}
+
+/// Geometry and collapse/expand animation state of the title bar's 3-button
+/// sidebar switch, shared between `render_title_bar` and `render_sidebar_toggle`.
 #[derive(Clone, Default)]
-pub(super) struct SwitchEnd(Rc<Cell<Pixels>>);
+pub(super) struct SwitchEnd {
+    geometry: Rc<Cell<SwitchGeometry>>,
+    motion: Rc<Cell<SidebarMotion>>,
+}
 
 impl SwitchEnd {
-    /// Fills the switch's box to learn its right edge as it is drawn, and
-    /// redraws `view` when that moves.
-    fn measure(&self, view: EntityId) -> impl IntoElement + use<> {
-        let end = self.0.clone();
+    fn width(&self) -> Pixels {
+        self.geometry.get().width
+    }
+
+    fn left(&self) -> Pixels {
+        self.geometry.get().left
+    }
+
+    /// Sample the current expand progress in `[0.0, 1.0]` (`1.0` = expanded,
+    /// `0.0` = collapsed) and schedule the next frame while animating.
+    /// Reverses smoothly from the currently sampled value if interrupted.
+    pub(super) fn sample(&self, open: bool, window: &mut Window, view: EntityId) -> f32 {
+        let target = if open { 1.0 } else { 0.0 };
+        let mut motion = self.motion.get();
+        let now = Instant::now();
+        let eval = |m: SidebarMotion| -> (f32, bool) {
+            let Some(started) = m.started_at else {
+                return (m.to, false);
+            };
+            let t = (started.elapsed().as_secs_f32() / SIDEBAR_TOGGLE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            let eased = ease_in_out_cubic(t);
+            let p = m.from + (m.to - m.from) * eased;
+            (p, t < 1.0)
+        };
+        match motion.last_open {
+            None => {
+                motion = SidebarMotion {
+                    last_open: Some(open),
+                    from: target,
+                    to: target,
+                    started_at: None,
+                };
+                self.motion.set(motion);
+                target
+            }
+            Some(prev) if prev != open => {
+                let (cur, _) = eval(motion);
+                motion = SidebarMotion {
+                    last_open: Some(open),
+                    from: cur,
+                    to: target,
+                    started_at: Some(now),
+                };
+                self.motion.set(motion);
+                window.on_next_frame(move |_, cx| cx.notify(view));
+                cur
+            }
+            Some(_) => {
+                let (p, active) = eval(motion);
+                if active {
+                    window.on_next_frame(move |_, cx| cx.notify(view));
+                    p
+                } else {
+                    if motion.started_at.is_some() {
+                        motion.started_at = None;
+                        motion.from = motion.to;
+                        self.motion.set(motion);
+                    }
+                    motion.to
+                }
+            }
+        }
+    }
+
+    /// Measures the switch's left origin (always) and full width (when
+    /// expanded), redrawing `view` whenever either changes.
+    fn measure(&self, view: EntityId, measure_width: bool) -> impl IntoElement + use<> {
+        let geometry = self.geometry.clone();
         canvas(
             move |bounds, window, _| {
-                if end.get() != bounds.right() {
-                    end.set(bounds.right());
+                let current = geometry.get();
+                let next = SwitchGeometry {
+                    left: bounds.left(),
+                    width: if measure_width {
+                        bounds.size.width
+                    } else {
+                        current.width
+                    },
+                };
+                if current != next {
+                    geometry.set(next);
                     window.on_next_frame(move |_, cx| cx.notify(view));
                 }
             },
@@ -384,11 +511,14 @@ impl SwitchEnd {
 
 /// Position against the workspace, whose left edge is also the dock's,
 /// rather than against TitleBar's platform-dependent traffic-light inset.
-/// It sits just past the list switch, so「凭据」and 显示/隐藏侧栏 read as one
-/// group and stay together however narrow the window gets.
+/// When open (`progress = 1.0`), it sits just past the list switch; as the
+/// sidebar collapses (`progress -> 0.0`), it glides left and eats the three
+/// switch buttons, landing on the first button's (`主机`) position.
 pub(super) fn render_sidebar_toggle(
     open: bool,
+    switch_progress: f32,
     switch_end: &SwitchEnd,
+    window: &Window,
     target: &FocusHandle,
 ) -> impl IntoElement {
     let target = target.clone();
@@ -397,12 +527,13 @@ pub(super) fn render_sidebar_toggle(
     } else {
         t!("workspace.title_bar.show_sidebar")
     };
+    let gap = window.rem_size() * 0.25;
+    let x = switch_end.left() + (switch_end.width() + gap) * switch_progress;
     h_flex()
         .absolute()
         .top_0()
-        .left(switch_end.0.get())
+        .left(x)
         .h(TITLE_BAR_HEIGHT)
-        .pl_1()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             Button::new("toggle-hosts")

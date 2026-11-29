@@ -17,11 +17,11 @@ use crate::settings::ConfigSection;
 /// dialog; the other two settle both documents without a dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AutoSync {
-    #[default]
     Ask,
     /// 本机为主: this computer's copies go over the cloud's.
     Local,
     /// 合并差异: of two changes to the same item, the later one wins.
+    #[default]
     Merge,
 }
 
@@ -118,9 +118,9 @@ impl Default for AccountProfile {
             sync_salt: String::new(),
             quota_bytes: 0,
             used_bytes: 0,
-            cloud_sync: false,
-            // Asking is the safe default: nothing is overwritten without a
-            // word the first time.
+            cloud_sync: true,
+            // Merging differences is the default so a fresh sign-in starts
+            // syncing automatically without overwriting either side.
             auto_sync: AutoSync::default(),
             cloud_config: true,
             cloud_sections: None,
@@ -218,7 +218,7 @@ impl AccountProfile {
             cloud_sync: object
                 .get("cloud_sync")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             auto_sync: object
                 .get("auto_sync")
                 .and_then(Value::as_str)
@@ -671,8 +671,8 @@ mod tests {
         assert_eq!(profile.username, "alice");
         assert_eq!(profile.quota_bytes, 0);
         assert!(profile.cloud_sync);
-        // No recorded policy asks first: the safe default.
-        assert_eq!(profile.auto_sync, AutoSync::Ask);
+        // No recorded policy defaults to merging differences.
+        assert_eq!(profile.auto_sync, AutoSync::Merge);
         // Software settings sync unless a profile turns them off.
         assert!(profile.cloud_config);
         assert_eq!(profile.settings_version, Some(7));

@@ -500,8 +500,8 @@ account.recovery.title:
   zh-CN: 保存你的恢复码
   en: Save your recovery code
 account.recovery.description:
-  zh-CN: 请立即抄写或离线保存以下 24 位恢复码。该恢复码仅在此处显示一次，服务器不保存明文。如果以后忘记密码或更换设备时密钥封装失配，只有凭此恢复码才能找回云端配置。
-  en: Write down or store this 24-character recovery code offline now. It is shown only once and the server never sees it. If you forget your password or encounter a key mismatch, this code is the only way to recover your cloud data.
+  zh-CN: 请立即保存以下 24 位恢复码（仅展示一次，服务器不保存明文）。恢复码仅在忘记并重置登录密码、且本机没有数据时用于找回云端配置；日常登录、换设备登录和主动修改密码都不需要它。
+  en: Save this 24-character recovery code now (shown once; the server never stores it). It is only needed to recover cloud data if you forget and reset your login password with no local copy left; everyday sign-in, new devices, and changing your password do not need it.
 account.recovery.copy:
   zh-CN: 复制恢复码
   en: Copy recovery code
