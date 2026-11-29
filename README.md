@@ -186,7 +186,7 @@ Apart from the user manual and the changelog, the documentation is in Chinese fo
 
 - [User manual](docs/manual.md): every feature in detail, with shortcuts
 - [Development](docs/development.md): building, testing, the data directory
-- [Releasing](docs/release.md): packaging, signing and publishing updates
+- [Release handbook](docs/release.md): packaging, signing and publishing client builds, and how to write the changelog; the backend and website release lives in the server repository's `docs/release-ops-manual.zh.md`
 - [Changelog](CHANGELOG.md)
 
 ## Roadmap
