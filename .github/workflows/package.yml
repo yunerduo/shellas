@@ -31,6 +31,13 @@ on:
         description: 构建完成后把产物与签名清单推到发布后台（需要流水线令牌）
         type: boolean
         default: false
+      severity:
+        description: 更新分级（选 required 会强制阻断所有旧版本客户端，不安装无法继续使用，谨慎选择）
+        type: choice
+        options:
+          - recommended
+          - required
+        default: recommended
   push:
     branches: ["package-*"]
     paths:
@@ -50,7 +57,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  SHELLAS_UPDATE_CHANNEL: stable
 
 jobs:
   version:
@@ -82,6 +88,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       VERSION: ${{ needs.version.outputs.version }}
+      SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}
       SHELLAS_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
@@ -89,7 +96,7 @@ jobs:
       - run: rustup target add "${{ matrix.arch }}-apple-darwin"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-unsigned-${{ matrix.arch }}
+          key: macos-unsigned-${{ matrix.arch }}-${{ needs.version.outputs.channel }}
       - name: Build the app bundle
         run: |
           export SHELLAS_BUILD_DATE=$(date -u +%Y-%m-%d)
@@ -126,11 +133,14 @@ jobs:
     timeout-minutes: 120
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}
       SHELLAS_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ needs.version.outputs.channel }}
       - uses: ilammy/setup-nasm@v1
       - name: Build
         shell: bash
@@ -193,6 +203,7 @@ jobs:
     timeout-minutes: 120
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}
       SHELLAS_COMMIT: ${{ github.sha }}
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -221,7 +232,7 @@ jobs:
       # Its own cache: build scripts compiled on a newer glibc do not run here.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ubuntu-20.04
+          key: ubuntu-20.04-${{ needs.version.outputs.channel }}
       - name: Build
         run: |
           export SHELLAS_BUILD_DATE=$(date -u +%Y-%m-%d)
@@ -252,6 +263,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       CHANNEL: ${{ needs.version.outputs.channel }}
+      SEVERITY: ${{ inputs.severity || 'recommended' }}
       PUBLIC_URL: ${{ vars.SHELLAS_PUBLIC_URL || 'https://shellas.agree.host' }}
       PIPELINE_TOKEN: ${{ secrets.SHELLAS_PIPELINE_TOKEN }}
     steps:
@@ -370,9 +382,18 @@ jobs:
           win_portable="ShellAs-$VERSION-windows-x86_64-portable.zip"
           linux="ShellAs-$VERSION-linux-x86_64.AppImage"
 
+          case "$SEVERITY" in
+            recommended | required) ;;
+            *)
+              echo "::error::invalid severity: '$SEVERITY' (must be recommended or required)"
+              exit 1
+              ;;
+          esac
+
           jq -n -j \
             --arg version "$VERSION" \
             --arg channel "$CHANNEL" \
+            --arg severity "$SEVERITY" \
             --arg published "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --rawfile notes "$work/notes.md" \
             --arg notes_url "$PUBLIC_URL/changelog#v$VERSION" \
@@ -393,6 +414,7 @@ jobs:
                 published_at: $published,
                 minimum_version: null,
                 rollout: 1.0,
+                severity: $severity,
                 notes: $notes,
                 notes_url: $notes_url,
                 assets: {

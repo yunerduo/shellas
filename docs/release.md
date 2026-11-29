@@ -41,10 +41,11 @@
 | Actions → `package` → Run workflow（手动） | 出包；`publish` 勾上才在最后发布 |
 | 推 `package-*` 分支 | 只出包，产物在本次运行的 Artifacts 里，不发布 |
 
-手动触发时的两个输入：
+手动触发时的三个输入：
 
 - `version`：留空，用 `Cargo.toml` 里的。
 - `publish`：勾上才会把产物和签名清单推到发布后台。只想验证能不能编过就留空。
+- `severity`：更新分级，可选 `recommended`（默认，仅提示更新）或 `required`（**强制更新，会阻断所有旧版本客户端，不安装无法继续使用**，非必要不要选）。
 
 一次手动构建三个平台全部重编，`macos`、`windows`、`linux` 三个任务并行，各自 `timeout-minutes: 120`。
 
@@ -71,7 +72,7 @@
 
 1. 收三个任务的产物到 `dist/`，逐个核对 7 个固定文件名都在；缺一个直接失败。**不能只发部分平台**，CI 这一层是硬校验。
 2. 逐个 `PUT https://shellas.agree.host/pipeline/v1/releases/<版本>/<文件>`，带 `X-Shellas-Sha256` 和 `X-Shellas-Source: github-actions`；遇到 429/500/502 退避重试三次。
-3. 从 `CHANGELOG.zh.md` 抽出 `## [<版本>]` 那一节，拼清单（5 个 `assets`、5 个 `installers`、`notes`、`notes_url`、`rollout: 1.0`、`minimum_version: null`），用 `MINISIGN_SECRET_KEY` 在 CI 内签名，trusted comment 为 `shellas-manifest <通道> <版本>`。
+3. 从 `CHANGELOG.zh.md` 抽出 `## [<版本>]` 那一节，拼清单（5 个 `assets`、5 个 `installers`、`severity`、`notes`、`notes_url`、`rollout: 1.0`、`minimum_version: null`），用 `MINISIGN_SECRET_KEY` 在 CI 内签名，trusted comment 为 `shellas-manifest <通道> <版本>`。
 4. `PUT /pipeline/v1/manifest/<通道>` 上传签名信封。服务端校验通道与版本后立即生效，官网 `/download` 和 `/changelog` 也跟着变。
 5. 从公网拉回 `/update/v1/<通道>.json`，用 `src/update/build_info.rs` 里的公钥验签，再逐个下载 5 个资产核对字节数与 SHA-256。
 
@@ -135,13 +136,13 @@
 
 规则：带 `-` 的只进 beta；正式版同时成为 beta 通道的最新版；beta 客户端也能收 stable 的版本。
 
-**当前线上只有 stable。** `https://shellas.agree.host/update/v1/beta.json` 是 404，说明 beta 通道从来没发过东西；`package.yml` 里的 `SHELLAS_UPDATE_CHANNEL: stable` 是工作流级环境变量，所有 CI 产物都会被编译成「跟随 stable 更新」。真要用 beta 通道，得同时改这个环境变量，否则 beta 包发出去也会盯着 stable 清单。这条没验证过，动之前先在测试版上走一遍。
+`package.yml` 的 `macos`、`windows`、`linux` 三个构建任务会按版本号自动传入 `SHELLAS_UPDATE_CHANNEL: ${{ needs.version.outputs.channel }}`（并把通道写入 `Swatinem/rust-cache` 的缓存键，避免编译期常量复用旧缓存）：带 `-` 的预发布版编出的客户端默认订阅 `beta` 通道，正式版订阅 `stable` 通道。若从未发布过 beta 版本，线上 `/update/v1/beta.json` 在首次发布前会返回 404，首次按 `x.y.z-beta.1` 发布后即生效。
 
 ### 分级（`severity`）
 
 `recommended`（建议更新，客户端提示）和 `required`（强制更新，不装不让用）。只有这两个值。
 
-CI 组装的清单里**没有 `severity` 字段**，服务端按缺省值 `recommended` 处理。要发强制更新版本，只能事后在后台「版本发布」里改，或者改用第 7 节的手工发布路径。强制更新会拦住所有用户，发布前想清楚。
+手动触发 `package.yml` 时通过 `severity` 下拉项选择，默认 `recommended`；`publish` 阶段会校验取值合法性并写入清单 `severity` 字段。也可以事后在后台「版本发布」里调整。强制更新会立刻阻断所有旧版本客户端，发布前务必确认清楚。
 
 ## 6. 密钥与变量
 
@@ -170,7 +171,7 @@ CI 组装的清单里**没有 `severity` 字段**，服务端按缺省值 `recom
 CI 这条路是常态。下面两种情况才走手工：
 
 - CI 挂了、GitHub Actions 不可用，但急需发一版。
-- 要发强制更新（`severity: required`），或者要撤下、补发某个版本。
+- 需要撤下、补发某个版本，或只发部分平台应急。
 
 工具都在服务端仓库：`shellas-server publish` 命令行，或后台 `/admin` →「版本发布」。用法见服务端仓库 `docs/release-ops-manual.zh.md` 第 10 节，那边也写了私钥放在哪里、清单字段怎么填。手工路径同样要求先传包、最后传清单，且清单里的 `size`/`sha256` 必须和实际文件一致，否则客户端一律按包损坏处理。
 
@@ -187,7 +188,7 @@ CI 这条路是常态。下面两种情况才走手工：
 
 ## 9. 已知的坑
 
-- **别用打 tag 的方式发版。** 仓库里还留着上游的 `.github/workflows/release.yml`，它由 `v*` tag 触发，往 R2（`dl.shellrs.com`）发布、建 GitHub Release、调上游官网的部署挂钩。本 fork 没有那套 secrets，跑了会在发布阶段失败，而且和本 fork 的发布线是两套东西。`package.yml` 才是本仓库的发版入口；`release.yml` 只为将来同步上游保留。仓库现有 tag 停在 `v0.1.9`，之后的版本都没打 tag。
+- **tag 不触发任何发布。** 上游遗留的 `.github/workflows/release.yml` 已删除，推送任意 `v*` tag 都不会触发任何发布工作流。本仓库只通过 `.github/workflows/package.yml` 手动触发发版；同步上游时若 `release.yml` 回来，按 `AGENTS.md` 约定保留删除。仓库现有 tag 停在 `v0.1.9`，之后的版本无需打 tag。
 - **必须五平台齐全。** `publish` 任务写死了 7 个文件、5 个资产键。想只发 Windows 得走手工 `publish`（它会跳过不存在的包）。
 - **清单版本与二进制版本要一致**，见第 1 节最后一段。
 - **同一个通道不能并发发两个版本**：后上传的清单会覆盖先生效的。两个人同时点发布，结果取决于谁最后 PUT 成功，中间可能有几秒钟客户端拿到指向另一半产物的清单。

@@ -108,6 +108,8 @@ git push origin dev
 
 正在功能分支上时，再 `git switch feat/x && git merge dev`。
 
+同步上游时若 `.github/workflows/release.yml` 回来（`deleted by us` 冲突），**保留删除**——该文件是上游由 `v*` tag 触发往 Cloudflare R2（`dl.shellrs.com`）发布的遗留工作流，本 fork 只用 `.github/workflows/package.yml` 手动发版。
+
 `merge --ff-only` 失败说明 `main` 上出现了本地提交，这是不该发生的状态：停下检查，不要用 merge commit 掩盖。
 
 rebase 出问题时：
