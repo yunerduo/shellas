@@ -4,6 +4,12 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/package.yml`, see `docs/release.md`) extracts the matching section from `CHANGELOG.zh.md` for the update manifest, the website changelog, and the in-app update dialog. Written in Markdown, for users.
 
+## [0.1.29]
+
+### Improved
+
+- Refined the interface.
+
 ## [0.1.28]
 
 ### Improved
