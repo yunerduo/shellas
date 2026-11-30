@@ -10,6 +10,11 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/logo/shellas.ico");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Match macOS / Linux's 8 MiB main-thread stack on Windows (MSVC
+        // defaults to 1 MiB, which overflows in deep GPUI render trees).
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        }
         let mut resource = winresource::WindowsResource::new();
         resource
             .set_icon("assets/logo/shellas.ico")
