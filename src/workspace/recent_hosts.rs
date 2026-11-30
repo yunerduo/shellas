@@ -119,7 +119,6 @@ impl RecentHosts {
                     .child(
                         Button::new("recent-quick-connect")
                             .primary()
-                            .small()
                             .icon(IconName::Search)
                             .label(t!("workspace.recent.find_host"))
                             .on_click({
@@ -131,7 +130,7 @@ impl RecentHosts {
                     )
                     .child(
                         Button::new("recent-new-host")
-                            .small()
+                            .outline()
                             .icon(IconName::Plus)
                             .label(t!("workspace.recent.new_host"))
                             .on_click(move |_, window, cx| {

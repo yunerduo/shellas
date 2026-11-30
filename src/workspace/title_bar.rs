@@ -92,6 +92,7 @@ pub fn render_title_bar(
             .ghost()
             .rounded_none()
             .h(TITLE_BAR_HEIGHT)
+            .px_3()
             .child(picture);
         match account_label {
             Some(label) => trigger.accessibility_label(label.clone()).child(
@@ -109,6 +110,7 @@ pub fn render_title_bar(
             .ghost()
             .rounded_none()
             .h(TITLE_BAR_HEIGHT)
+            .px_3()
             .icon(CatalogIcon::CircleUser)
             .label(t!("account.sign_in"))
     };
@@ -157,7 +159,6 @@ pub fn render_title_bar(
                             } else {
                                 let group = ButtonGroup::new("sidebar-mode")
                                     .ghost()
-                                    .small()
                                     .child(
                                         Button::new("show-hosts")
                                             .icon(CatalogIcon::Server)
@@ -234,6 +235,7 @@ pub fn render_title_bar(
                                 .ghost()
                                 .rounded_none()
                                 .h(TITLE_BAR_HEIGHT)
+                                .w(px(38.))
                                 .icon(IconName::Search)
                                 .tooltip(t!("workspace.title_bar.quick_connect"))
                                 .accessibility_label(t!("workspace.title_bar.quick_connect"))
@@ -248,6 +250,7 @@ pub fn render_title_bar(
                                 .ghost()
                                 .rounded_none()
                                 .h(TITLE_BAR_HEIGHT)
+                                .w(px(38.))
                                 .icon(CatalogIcon::Zap)
                                 .accessibility_label(t!("workspace.title_bar.temporary_connection"))
                                 .tooltip(t!("workspace.title_bar.temporary_connection_tooltip"))
@@ -260,6 +263,7 @@ pub fn render_title_bar(
                                 .ghost()
                                 .rounded_none()
                                 .h(TITLE_BAR_HEIGHT)
+                                .w(px(38.))
                                 .icon(CatalogIcon::Terminal)
                                 .accessibility_label(t!("workspace.title_bar.local_terminal"))
                                 .tooltip_with_action(
@@ -301,6 +305,7 @@ pub fn render_title_bar(
                                 .ghost()
                                 .rounded_none()
                                 .h(TITLE_BAR_HEIGHT)
+                                .px_3()
                                 .icon(CatalogIcon::Settings)
                                 .label(t!("workspace.sidebar.settings"))
                                 .tooltip_with_action(
@@ -333,6 +338,7 @@ pub fn render_title_bar(
                                 .ghost()
                                 .rounded_none()
                                 .h(TITLE_BAR_HEIGHT)
+                                .w(px(38.))
                                 .icon(if dark { IconName::Sun } else { IconName::Moon })
                                 .tooltip(if dark {
                                     t!("workspace.title_bar.to_light")
@@ -538,7 +544,6 @@ pub(super) fn render_sidebar_toggle(
         .child(
             Button::new("toggle-hosts")
                 .ghost()
-                .small()
                 .icon(if open {
                     IconName::PanelLeft
                 } else {

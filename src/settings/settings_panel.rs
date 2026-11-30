@@ -276,7 +276,6 @@ impl Render for SettingsPanel {
             .text_color(cx.theme().foreground)
             .child(
                 Settings::new("settings-categories")
-                    .small()
                     // Split geometry is an API boundary that takes `Pixels`.
                     .sidebar_width(px(200.))
                     .with_group_variant(GroupBoxVariant::Outline)
@@ -1347,7 +1346,6 @@ fn bridge_path_row(client: BridgeClient, path: String, cx: &App) -> impl IntoEle
         .child(
             Button::new(SharedString::from(format!("bridge-copy-{}", client.key())))
                 .outline()
-                .small()
                 .icon(Icon::new(IconName::Copy))
                 .label(t!("settings.bridge.copy"))
                 .on_click(move |_, window, cx| {
@@ -1758,7 +1756,6 @@ fn skill_actions_item(installable: bool) -> SettingItem {
             .child(
                 Button::new("check-cli-integration")
                     .outline()
-                    .small()
                     .icon(Icon::new(CatalogIcon::RefreshCw))
                     .label(t!("settings.cli.check"))
                     .disabled(!installable)
@@ -1769,7 +1766,6 @@ fn skill_actions_item(installable: bool) -> SettingItem {
             .child(
                 Button::new("copy-agent-skill")
                     .outline()
-                    .small()
                     .icon(Icon::new(IconName::Copy))
                     .label(t!("settings.cli.copy_skills"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(CopyAgentSkill), cx)),
@@ -1865,7 +1861,7 @@ fn skill_row(
 /// Installing is the step the row asks for, so it is the primary button;
 /// removing is not.
 fn row_button(id: impl Into<ElementId>, label: SharedString, install: bool) -> Button {
-    let button = Button::new(id).small().label(label);
+    let button = Button::new(id).label(label);
     if install {
         button.primary()
     } else {

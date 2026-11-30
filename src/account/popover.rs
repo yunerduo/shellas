@@ -95,7 +95,6 @@ fn signed_out(
                 .child(
                     Button::new("account-sign-in")
                         .primary()
-                        .small()
                         .label(t!("account.sign_in"))
                         .on_click(move |_, window, cx| {
                             sign_in.dispatch_action(&SignInAccount, window, cx)
@@ -103,8 +102,7 @@ fn signed_out(
                 )
                 .child(
                     Button::new("account-register")
-                        .ghost()
-                        .small()
+                        .outline()
                         .label(t!("account.register"))
                         .on_click(move |_, window, cx| {
                             register.dispatch_action(&RegisterAccount, window, cx)
@@ -182,7 +180,6 @@ fn signed_in(
                 .child(
                     Button::new("account-open-settings")
                         .outline()
-                        .small()
                         .label(t!("account.settings"))
                         .on_click(move |_, window, cx| {
                             open_settings.dispatch_action(&OpenAccountSettings, window, cx)
@@ -190,8 +187,7 @@ fn signed_in(
                 )
                 .child(
                     Button::new("account-sign-out")
-                        .ghost()
-                        .small()
+                        .outline()
                         .label(t!("account.sign_out"))
                         .on_click(move |_, window, cx| {
                             sign_out.dispatch_action(&SignOutAccount, window, cx)

@@ -8,7 +8,7 @@ use std::time::Duration;
 use std::{fs, io};
 
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, ThemeMode, WindowExt as _,
+    ActiveTheme as _, IconName, ThemeMode, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::Notification,
@@ -408,7 +408,6 @@ fn image_field(
         .child(
             Button::new(column_id("background-choose", mode))
                 .outline()
-                .small()
                 .label(t!("settings.background.choose"))
                 .on_click(window.listener_for(editor, move |editor, _, window, cx| {
                     editor.choose(mode, window, cx)
@@ -418,7 +417,6 @@ fn image_field(
             field.child(
                 Button::new(column_id("background-clear", mode))
                     .ghost()
-                    .small()
                     .icon(IconName::Close)
                     .tooltip(t!("settings.background.clear"))
                     .on_click(

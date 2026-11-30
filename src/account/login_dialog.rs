@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
@@ -845,7 +845,6 @@ impl Render for LoginForm {
                     h_flex().w_full().justify_end().child(
                         Button::new("account-forgot")
                             .ghost()
-                            .small()
                             .label(t!("account.forgot.link"))
                             .disabled(working)
                             .on_click({
@@ -862,7 +861,6 @@ impl Render for LoginForm {
                     h_flex().w_full().child(
                         Button::new("account-change-email")
                             .ghost()
-                            .small()
                             .label(t!("account.forgot.change_email"))
                             .disabled(working)
                             .on_click({

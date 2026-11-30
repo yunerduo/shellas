@@ -126,7 +126,6 @@ impl Render for RecoveryCodeDialog {
                     .child(
                         Button::new("account-recovery-copy")
                             .outline()
-                            .small()
                             .label(copy_label)
                             .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                     ),
@@ -700,7 +699,6 @@ impl Render for MigrateForm {
                 h_flex().w_full().justify_end().child(
                     Button::new("account-migrate-forgot-old")
                         .ghost()
-                        .small()
                         .label(t!("account.migrate.forgot_old"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_to_discard(window, cx);

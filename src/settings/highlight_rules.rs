@@ -293,7 +293,6 @@ impl HighlightRulesEditor {
         h_flex().w_full().justify_end().child(
             Button::new("add-highlight-rule")
                 .outline()
-                .small()
                 .icon(Icon::new(IconName::Plus))
                 .label(t!("settings.highlight.add_rule"))
                 .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),

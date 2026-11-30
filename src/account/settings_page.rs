@@ -48,14 +48,12 @@ fn signed_out_groups(
             .child(
                 Button::new("account-settings-sign-in")
                     .primary()
-                    .small()
                     .label(t!("account.sign_in"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(SignInAccount), cx)),
             )
             .child(
                 Button::new("account-settings-register")
-                    .ghost()
-                    .small()
+                    .outline()
                     .label(t!("account.register"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(RegisterAccount), cx)
@@ -110,7 +108,6 @@ fn profile_group(account: &Entity<AccountStore>) -> SettingGroup {
             .child(
                 Button::new("account-avatar-change")
                     .outline()
-                    .small()
                     .label(t!("settings.account.change_avatar"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(ChangeAccountAvatar), cx)
@@ -120,7 +117,6 @@ fn profile_group(account: &Entity<AccountStore>) -> SettingGroup {
                 row.child(
                     Button::new("account-avatar-remove")
                         .ghost()
-                        .small()
                         .label(t!("settings.account.remove_avatar"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(RemoveAccountAvatar), cx)
@@ -139,11 +135,11 @@ fn profile_group(account: &Entity<AccountStore>) -> SettingGroup {
         h_flex()
             .min_w_0()
             .gap_2()
+            .items_center()
             .child(div().min_w_0().whitespace_normal().text_sm().child(shown))
             .child(
                 Button::new("account-nickname-edit")
                     .outline()
-                    .small()
                     .label(t!("settings.account.edit_nickname"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(EditAccountNickname), cx)
@@ -170,11 +166,11 @@ fn profile_group(account: &Entity<AccountStore>) -> SettingGroup {
         h_flex()
             .min_w_0()
             .gap_2()
+            .items_center()
             .child(div().min_w_0().whitespace_normal().text_sm().child(shown))
             .child(
                 Button::new("account-change-email")
                     .outline()
-                    .small()
                     .label(t!("settings.account.change_email"))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(ChangeAccountEmail), cx)
@@ -208,7 +204,6 @@ fn profile_group(account: &Entity<AccountStore>) -> SettingGroup {
                     h_flex().gap_2().child(
                         Button::new("account-change-password")
                             .outline()
-                            .small()
                             .label(t!("settings.account.change_password"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(ChangeAccountPassword), cx)
@@ -328,7 +323,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                     actions = actions.child(
                         Button::new("account-create-sync-key")
                             .primary()
-                            .small()
                             .label(t!("settings.account.action.create_key"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(CreateSyncKey), cx)
@@ -340,7 +334,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         .child(
                             Button::new("account-relogin-unlock")
                                 .outline()
-                                .small()
                                 .label(t!("settings.account.action.relogin"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(SignInAccount), cx)
@@ -348,8 +341,7 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         )
                         .child(
                             Button::new("account-recover-with-code")
-                                .ghost()
-                                .small()
+                                .outline()
                                 .label(t!("settings.account.action.recover_with_code"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(RecoverWithCode), cx)
@@ -361,7 +353,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         .child(
                             Button::new("account-migrate-sync")
                                 .primary()
-                                .small()
                                 .label(t!("settings.account.action.migrate"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(MigrateCloudSync), cx)
@@ -370,7 +361,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         .child(
                             Button::new("account-discard-rebuild")
                                 .danger()
-                                .small()
                                 .label(t!("settings.account.action.discard_rebuild"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
@@ -382,7 +372,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         .child(
                             Button::new("account-recover-with-code")
                                 .primary()
-                                .small()
                                 .label(t!("settings.account.action.recover_with_code"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(RecoverWithCode), cx)
@@ -391,7 +380,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         .child(
                             Button::new("account-discard-rebuild")
                                 .danger()
-                                .small()
                                 .label(t!("settings.account.action.discard_rebuild"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
@@ -402,7 +390,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                     actions = actions.child(
                         Button::new("account-rotate-recovery")
                             .outline()
-                            .small()
                             .label(t!("settings.account.action.rotate_recovery"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(RotateRecoveryCode), cx)
@@ -477,8 +464,7 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
             .when(can_recover && snapshot.has_recovery, |row| {
                 row.child(
                     Button::new("account-recovery-entry")
-                        .ghost()
-                        .small()
+                        .outline()
                         .label(t!("settings.account.action.recover_with_code"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(RecoverWithCode), cx)
@@ -543,7 +529,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
             .child(
                 Button::new("account-upload")
                     .outline()
-                    .small()
                     .label(t!("settings.account.upload_now"))
                     .disabled(!can_sync_now)
                     .on_click(|_, window, cx| {
@@ -558,7 +543,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                 row = row.child(
                     Button::new("account-sync-action-rollback")
                         .primary()
-                        .small()
                         .label(t!("settings.account.action.resolve_rollback"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ConfirmCloudRollback), cx)
@@ -570,7 +554,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         row = row.child(
                             Button::new("account-sync-action-relogin")
                                 .primary()
-                                .small()
                                 .label(t!("settings.account.action.relogin"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(SignInAccount), cx)
@@ -582,7 +565,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                             .child(
                                 Button::new("account-sync-action-recover")
                                     .primary()
-                                    .small()
                                     .label(t!("settings.account.action.recover_with_code"))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(Box::new(RecoverWithCode), cx)
@@ -591,7 +573,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                             .child(
                                 Button::new("account-sync-action-discard")
                                     .danger()
-                                    .small()
                                     .label(t!("settings.account.action.discard_rebuild"))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(
@@ -606,7 +587,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                             .child(
                                 Button::new("account-sync-action-migrate")
                                     .primary()
-                                    .small()
                                     .label(t!("settings.account.action.migrate"))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(Box::new(MigrateCloudSync), cx)
@@ -615,7 +595,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                             .child(
                                 Button::new("account-sync-action-discard")
                                     .danger()
-                                    .small()
                                     .label(t!("settings.account.action.discard_rebuild"))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(
@@ -629,7 +608,6 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         row = row.child(
                             Button::new("account-sync-action-create")
                                 .primary()
-                                .small()
                                 .label(t!("settings.account.action.create_key"))
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(CreateSyncKey), cx)
