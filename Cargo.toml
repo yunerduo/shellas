@@ -210,6 +210,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+[profile.dev]
+debug = "line-tables-only"
+
 # Optimize the rendering stack in debug builds (per gpui-kit's installation
 # guide); shellrs itself stays unoptimized and debuggable.
 [profile.dev.package]
