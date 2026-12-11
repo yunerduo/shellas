@@ -136,11 +136,13 @@ ShellAs 把 Xshell 式的主机管理和多标签终端、WinSCP 式的双栏 SF
 
 | 系统 | 安装包 | 说明 |
 | --- | --- | --- |
-| macOS 11+（Apple Silicon） | `ShellAs-<版本>-macos-aarch64.dmg` | 已签名并经过 Apple 公证。打开 DMG，把 ShellAs 拖进「应用程序」 |
-| macOS 11+（Intel） | `ShellAs-<版本>-macos-x86_64.dmg` | 已签名并经过 Apple 公证。打开 DMG，把 ShellAs 拖进「应用程序」 |
+| macOS 11+（Apple Silicon） | `ShellAs-<版本>-macos-aarch64.dmg` | 未使用 Apple Developer ID 签名或公证，首次打开见下方说明。打开 DMG，把 ShellAs 拖进「应用程序」 |
+| macOS 11+（Intel） | `ShellAs-<版本>-macos-x86_64.dmg` | 未使用 Apple Developer ID 签名或公证，首次打开见下方说明。打开 DMG，把 ShellAs 拖进「应用程序」 |
 | Windows x64 | `ShellAs-<版本>-windows-x86_64-setup.exe` | 按当前用户安装，不需要管理员权限。安装程序暂未签名，SmartScreen 拦下时点「更多信息 › 仍要运行」 |
 | Windows x64（便携版） | `ShellAs-<版本>-windows-x86_64-portable.zip` | 解压到自己能写入的文件夹，运行 `shellas.exe`，数据都在旁边的 `data` 文件夹里。见[Windows 便携版](docs/manual.zh.md#windows-便携版) |
 | Linux x64 | `ShellAs-<版本>-linux-x86_64.AppImage` | `chmod +x` 后直接运行，需要 glibc 2.31 以上（Ubuntu 20.04、Debian 11 及更新的版本） |
+
+macOS 首次打开时，如果系统提示“无法验证开发者”或“已损坏”，在 Finder 中右键 ShellAs 选择「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/ShellAs.app`。这只移除下载隔离标记，不代表包已通过 Apple 公证。
 
 GitHub 会给每个资源给出 SHA-256 摘要，ShellAs 安装前会按它核对安装包。
 

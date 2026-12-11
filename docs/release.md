@@ -61,7 +61,7 @@
 
 几个容易踩的点：
 
-- **macOS 包未签名、未公证。** 本 fork 没有 Apple 开发者证书，`package.yml` 里没有 codesign / notarytool / staple。用户首次打开要右键 →「打开」，或 `xattr -dr com.apple.quarantine /Applications/ShellAs.app`。下载页已经写了这两条，别在发版说明里承诺「已签名」。
+- **macOS 包没有 Developer ID 签名或公证，但构建时做了 ad-hoc 签名。** 本 fork 没有 Apple 开发者证书，`package.yml` 里没有 Developer ID codesign / notarytool / staple。ad-hoc 签名只保证束完整性可被 `codesign --verify` 校验，应用内更新因此不会停在「签名无效」；它不证明发布者身份，也不能消除 Gatekeeper 的未识别开发者提示。用户首次打开要右键 →「打开」，或 `xattr -dr com.apple.quarantine /Applications/ShellAs.app`。下载页已经写了这两条，别在发版说明里承诺「已由 Apple 认证开发者签名」或「已公证」。
 - **macOS 在 Intel runner 上交叉编译两个架构。** 不是 GitHub 的 arm64 runner 排不上机器，而是显式这么选的；`lipo -verify_arch` 会兜一层。
 - **Windows 便携版 zip 里有四项**：`shellas.exe`、`shellas-cli.exe`、空的 `data\`、`bridge\`（`xshell.exe`、`putty.exe`、`securecrt.exe`、`securenetterm.exe`）。工作流会核对这个清单，多一个少一个都会失败。根上有 `data` 是「便携」的判定依据。
 - **Linux 产物在 Ubuntu 20.04 里构建**，glibc 2.31 及以上可用（下载页写的也是 2.31）。
@@ -195,4 +195,4 @@ CI 这条路是常态。下面两种情况才走手工：
 - **官网不需要重新构建。** 下载页和更新日志直接读数据库，清单生效即变。旧文档里「需要重新构建 shellrs.com」的说法是上游 Cloudflare 那条线的，本 fork 不适用。
 - **英文更新日志 CI 不校验**，见 4.2。
 - **`packaging/make-manifest.sh` 和 `packaging/manifest.example.json` 是上游遗留**：脚本里的下载前缀还是 `dl.shellrs.com`。本 fork 的清单由 CI 用 `jq` 直接拼，改清单格式时以 `package.yml` 和 `src/update/manifest.rs` 为准。
-- **macOS 包未签名**，见 3.1。下载页有说明，但用户还是会来问，客服口径提前对齐。
+- **macOS 包没有 Developer ID 签名或公证，只有 ad-hoc 签名**，见 3.1。下载页有说明，但用户还是会来问，客服口径提前对齐。

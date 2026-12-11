@@ -83,8 +83,8 @@ update.install.tool_failed:
   zh-CN: "%{program}：%{error}"
   en: "%{program}: %{error}"
 update.install.bad_signature:
-  zh-CN: 新版本的签名无效或不是 ShellAs 的开发者
-  en: the new version’s signature isn’t valid or isn’t from ShellAs’s developer
+  zh-CN: 新版本的代码签名无效，或不是可信的 ShellAs 更新
+  en: the new version’s code signature isn’t valid or isn’t from the trusted ShellAs update source
 update.install.no_app:
   zh-CN: 更新包里没有应用程序
   en: the update package has no app in it

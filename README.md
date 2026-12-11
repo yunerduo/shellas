@@ -136,11 +136,13 @@ Download from GitHub [Releases](https://github.com/yunerduo/shellas/releases). B
 
 | System | Package | Notes |
 | --- | --- | --- |
-| macOS 11+ (Apple Silicon) | `ShellAs-<version>-macos-aarch64.dmg` | Signed and notarized. Open the DMG and drag ShellAs into Applications |
-| macOS 11+ (Intel) | `ShellAs-<version>-macos-x86_64.dmg` | Signed and notarized. Open the DMG and drag ShellAs into Applications |
+| macOS 11+ (Apple Silicon) | `ShellAs-<version>-macos-aarch64.dmg` | Not signed with a Developer ID or notarized; see the first-open note below. Open the DMG and drag ShellAs into Applications |
+| macOS 11+ (Intel) | `ShellAs-<version>-macos-x86_64.dmg` | Not signed with a Developer ID or notarized; see the first-open note below. Open the DMG and drag ShellAs into Applications |
 | Windows x64 | `ShellAs-<version>-windows-x86_64-setup.exe` | Installs per user, no administrator rights needed. The installer is not signed yet; if SmartScreen stops it, choose "More info › Run anyway" |
 | Windows x64 (portable) | `ShellAs-<version>-windows-x86_64-portable.zip` | Unzip into a folder you can write to and run `shellas.exe`; its data stays in the `data` folder beside it. See [Windows portable](docs/manual.md#windows-portable) |
 | Linux x64 | `ShellAs-<version>-linux-x86_64.AppImage` | `chmod +x` and run. Needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11 and later) |
+
+On first launch, if macOS says the developer cannot be verified or the app is damaged, right-click ShellAs in Finder and choose Open, or run `xattr -dr com.apple.quarantine /Applications/ShellAs.app`. This removes the download quarantine flag; it does not mean the package was notarized by Apple.
 
 GitHub publishes a SHA-256 digest for every asset, and ShellAs checks the package against it before installing.
 
