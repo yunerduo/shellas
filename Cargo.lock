@@ -8012,7 +8012,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "aes-gcm 0.10.3",
  "alacritty_terminal",

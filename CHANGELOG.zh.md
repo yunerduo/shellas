@@ -4,6 +4,15 @@
 
 每个版本一节，标题写成 `## [版本号]`，可以在后面加日期。每一节同时写中文（这里）和英文（[CHANGELOG.md](CHANGELOG.md)），在同一次提交里。发版流程（`.github/workflows/package.yml`，详见 `docs/release.md`）会从中文版抽取对应版本一节写入更新清单、官网更新日志与客户端更新对话框。用 Markdown 书写，面向使用者。
 
+## [0.1.30]
+
+### 修复已知缺陷
+
+- 终端里用 Ctrl+Insert 复制、Shift+Insert 粘贴时，不再把 `^[[2~` 这类按键序列打进输入行。
+- 带修饰键的 Insert、Delete、PageUp、PageDown、F5–F12、F1–F4 按 xterm 的编码发送，Ctrl+Delete 这类组合不再以未加修饰的样子送到远端；Alt 组合也不再重复补一个 Esc。
+- 剪贴板为空时粘贴，不再向远端发出多余的括号粘贴标记。
+- macOS 版本改用 ad-hoc 签名，应用内更新不再被误判为签名无效。这不代表经过 Apple 开发者签名或公证。
+
 ## [0.1.29]
 
 ### 优化操作体验

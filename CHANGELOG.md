@@ -4,6 +4,15 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/package.yml`, see `docs/release.md`) extracts the matching section from `CHANGELOG.zh.md` for the update manifest, the website changelog, and the in-app update dialog. Written in Markdown, for users.
 
+## [0.1.30]
+
+### Fixed
+
+- Copying with Ctrl+Insert and pasting with Shift+Insert in the terminal no longer types key sequences such as `^[[2~` into the input line.
+- Insert, Delete, PageUp, PageDown, F5–F12 and F1–F4 with modifiers are now sent with xterm's encoding, so combinations such as Ctrl+Delete no longer reach the remote host as the unmodified key, and Alt combinations no longer get an extra Esc.
+- Pasting an empty clipboard no longer sends stray bracketed-paste markers to the remote host.
+- macOS builds are now ad-hoc signed, so in-app updates are no longer mistaken for having an invalid signature. This is not an Apple developer signature or notarization.
+
 ## [0.1.29]
 
 ### Improved
