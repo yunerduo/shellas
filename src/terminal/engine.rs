@@ -412,7 +412,11 @@ impl TerminalEngine {
     }
 
     pub fn paste(&self, text: &str) {
-        self.send_user_input(encode_paste(text, self.mode()));
+        let bytes = encode_paste(text, self.mode());
+        if bytes.is_empty() {
+            return;
+        }
+        self.send_user_input(bytes);
     }
 
     /// Put `command` on the shell's input line, as a paste, and with `run`
@@ -1522,6 +1526,11 @@ fn sanitize_title(title: &str) -> Option<String> {
 
 fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Nothing to paste: the markers alone would reach the shell as text in
+    // a program that does not take them, and the line stays as it is.
+    if normalized.is_empty() {
+        return Vec::new();
+    }
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{}\x1b[201~", normalized.replace('\x1b', "")).into_bytes()
     } else {
@@ -2240,6 +2249,9 @@ mod tests {
             b"\x1b[200~a\nbc\x1b[201~"
         );
         assert_eq!(encode_paste("a\rb", TermMode::default()), b"a\nb");
+        // Nothing to paste is nothing sent: not a bare pair of markers.
+        assert!(encode_paste("", TermMode::BRACKETED_PASTE).is_empty());
+        assert!(encode_paste("", TermMode::default()).is_empty());
     }
 
     #[test]

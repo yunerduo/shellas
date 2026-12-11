@@ -410,6 +410,37 @@ impl Shortcut {
         }
     }
 
+    /// A second conventional key, kept only while the primary shortcut is
+    /// untouched. Changing or disabling the shortcut also frees this key for
+    /// another command.
+    fn alternate_keys(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            return "";
+        }
+        match self.id {
+            "terminal-copy" => "ctrl-insert",
+            "terminal-paste" => "shift-insert",
+            _ => "",
+        }
+    }
+
+    /// Every key currently bound for this shortcut. The primary goes last:
+    /// the last binding registered is the one menus and tooltips show, and
+    /// the settings page lists the primary alone.
+    fn configured_keys(&self, overrides: &ShortcutOverrides) -> Vec<String> {
+        let mut keys = Vec::with_capacity(2);
+        if overrides.is_default(self) {
+            let alternate = self.alternate_keys();
+            if !alternate.is_empty() {
+                keys.push(alternate.to_string());
+            }
+        }
+        if let Some(primary) = overrides.keys(self) {
+            keys.push(primary);
+        }
+        keys
+    }
+
     fn is_global(&self) -> bool {
         self.contexts.is_empty()
     }
@@ -446,9 +477,9 @@ impl Shortcut {
     }
 
     fn bindings(&self, overrides: &ShortcutOverrides) -> Vec<KeyBinding> {
-        let Some(keys) = overrides.keys(self).filter(|_| !self.system_wide) else {
+        if self.system_wide {
             return Vec::new();
-        };
+        }
         let contexts: Vec<Option<&str>> = if self.is_global() {
             vec![None]
         } else {
@@ -456,19 +487,21 @@ impl Shortcut {
         };
         let mut bindings = Vec::new();
         for context in contexts {
-            for (keystroke, digit) in self.keystrokes(&keys) {
-                let predicate = context
-                    .and_then(|context| KeyBindingContextPredicate::parse(context).ok())
-                    .map(Rc::new);
-                if let Ok(binding) = KeyBinding::load(
-                    &keystroke.unparse(),
-                    (self.action)(digit),
-                    predicate,
-                    false,
-                    None,
-                    &DummyKeyboardMapper,
-                ) {
-                    bindings.push(binding);
+            for keys in self.configured_keys(overrides) {
+                for (keystroke, digit) in self.keystrokes(&keys) {
+                    let predicate = context
+                        .and_then(|context| KeyBindingContextPredicate::parse(context).ok())
+                        .map(Rc::new);
+                    if let Ok(binding) = KeyBinding::load(
+                        &keystroke.unparse(),
+                        (self.action)(digit),
+                        predicate,
+                        false,
+                        None,
+                        &DummyKeyboardMapper,
+                    ) {
+                        bindings.push(binding);
+                    }
                 }
             }
         }
@@ -519,9 +552,11 @@ impl ShortcutOverrides {
         matches!(self.0.get(shortcut.id), Some(None))
     }
 
-    /// Bind `shortcut` to `keys`. Its default is stored as no change.
+    /// Bind `shortcut` to `keys`. Either default key is stored as no change,
+    /// keeping the primary and its conventional fallback together.
     pub fn set(&mut self, shortcut: &Shortcut, keys: String) {
-        if same_keys(&keys, shortcut.default_keys()) {
+        if same_keys(&keys, shortcut.default_keys()) || same_keys(&keys, shortcut.alternate_keys())
+        {
             self.reset(shortcut);
         } else {
             self.0.insert(shortcut.id.to_string(), Some(keys));
@@ -626,10 +661,11 @@ pub fn check(
         if std::ptr::eq(other, shortcut) || !other.shares_scope(shortcut) {
             continue;
         }
-        let Some(other_keys) = overrides.keys(other) else {
-            continue;
-        };
-        let taken = other.keystrokes(&other_keys);
+        let taken: Vec<_> = other
+            .configured_keys(overrides)
+            .iter()
+            .flat_map(|other_keys| other.keystrokes(other_keys))
+            .collect();
         if pressed.iter().any(|(pressed, _)| {
             taken
                 .iter()
@@ -1245,6 +1281,56 @@ mod tests {
         overrides.set(new_host, new_host.default_keys().into());
         assert!(overrides.is_default(new_host));
         assert_eq!(overrides, ShortcutOverrides::default());
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Recording the conventional fallback keeps both defaults rather
+            // than replacing the primary key with the fallback.
+            let copy = shortcut("terminal-copy");
+            let paste = shortcut("terminal-paste");
+            overrides.set(copy, "ctrl-insert".into());
+            overrides.set(paste, "shift-insert".into());
+            assert!(overrides.is_default(copy));
+            assert!(overrides.is_default(paste));
+            assert_eq!(overrides, ShortcutOverrides::default());
+        }
+    }
+
+    /// The Insert fallbacks on Windows and Linux: bound with the defaults,
+    /// gone once the shortcut changes, and never the key a menu shows.
+    #[test]
+    fn the_insert_keys_follow_the_default_copy_and_paste() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let bound = |overrides: &ShortcutOverrides, action: &str, keys: &str| {
+            described(&key_bindings(overrides))
+                .iter()
+                .any(|(bound, name, context)| {
+                    bound == keys
+                        && name == action
+                        && context.as_deref() == Some(super::TERMINAL_KEY_CONTEXT)
+                })
+        };
+        let defaults = ShortcutOverrides::default();
+        assert!(bound(&defaults, "shellrs::CopyTerminal", "ctrl-shift-c"));
+        assert!(bound(&defaults, "shellrs::CopyTerminal", "ctrl-insert"));
+        assert!(bound(&defaults, "shellrs::PasteTerminal", "ctrl-shift-v"));
+        assert!(bound(&defaults, "shellrs::PasteTerminal", "shift-insert"));
+        // The primary is registered last: menus and tooltips show it.
+        let bindings = described(&key_bindings(&defaults));
+        let copy = bindings
+            .iter()
+            .rfind(|(_, name, _)| name == "shellrs::CopyTerminal")
+            .unwrap();
+        assert_eq!(copy.0, "ctrl-shift-c");
+
+        // A shortcut of the user's own takes its fallback away.
+        let mut changed = ShortcutOverrides::default();
+        changed.set(shortcut("terminal-copy"), primary("q"));
+        assert!(bound(&changed, "shellrs::CopyTerminal", "ctrl-q"));
+        assert!(!bound(&changed, "shellrs::CopyTerminal", "ctrl-insert"));
+        assert!(bound(&changed, "shellrs::PasteTerminal", "shift-insert"));
     }
 
     #[test]
@@ -1380,6 +1466,24 @@ mod tests {
             check(shortcut("terminal-copy"), clear.default_keys()),
             Err(Refusal::UsedBy("terminal-clear"))
         );
+        if !cfg!(target_os = "macos") {
+            // The conventional Insert fallback belongs to copy / paste only
+            // while those shortcuts keep their defaults.
+            assert_eq!(
+                check(clear, "ctrl-insert"),
+                Err(Refusal::UsedBy("terminal-copy"))
+            );
+            assert_eq!(
+                check(clear, "shift-insert"),
+                Err(Refusal::UsedBy("terminal-paste"))
+            );
+            let mut changed = ShortcutOverrides::default();
+            changed.disable(shortcut("terminal-copy"));
+            assert_eq!(
+                super::check(clear, &keys("ctrl-insert"), &changed, &fixed),
+                Ok("ctrl-insert".into())
+            );
+        }
 
         // 切换到标签 1…9 takes any digit for all nine, and holds them all.
         let tabs = shortcut("switch-to-tab");

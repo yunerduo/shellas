@@ -536,7 +536,7 @@ async fn terminal_selection_copies_only_on_command_and_finishes_outside_view(
 #[gpui_kit::test]
 async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut TestAppContext) {
     let factory = Arc::new(FakeTerminalFactory::default());
-    let (handle, workspace) = open_running_local_terminal(cx, factory).await;
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
     let settings = cx.update(|cx| workspace.read(cx).settings().clone());
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
         window.render_frame(cx);
@@ -585,7 +585,85 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("run:1$ alpha.txt 会议纪要.md".into())
         );
+        // Selecting again and again copies, and types nothing into the shell:
+        // no key of the copy's own reaches it.
+        for _ in 0..3 {
+            window.drag(
+                from,
+                point(bounds.right() - px(1.), bounds.top() + px(8.)),
+                cx,
+            );
+        }
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("run:1$ alpha.txt 会议纪要.md".into())
+        );
     });
+    assert_eq!(factory.written_text(), "", "copying must not type anything");
+}
+
+#[gpui_kit::test]
+async fn insert_keys_copy_and_paste_without_sending_escape_sequences(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _workspace) = open_running_local_terminal(cx, factory.clone()).await;
+
+    in_frame(cx, handle, |window, cx| {
+        let bounds = window.find(("local-terminal", 1_u64)).bounds();
+        let from = point(bounds.left() + px(1.), bounds.top() + px(8.));
+        let to = point(bounds.right() - px(1.), bounds.top() + px(8.));
+        window.drag(from, to, cx);
+        factory.writes.lock().unwrap().clear();
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-insert", cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-c", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("run:1$ alpha.txt 会议纪要.md".into())
+    );
+    assert_eq!(
+        factory.written_text(),
+        "",
+        "copy must not type into the shell"
+    );
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("来自剪贴板".into()));
+    });
+    in_frame(cx, handle, |window, cx| {
+        #[cfg(not(target_os = "macos"))]
+        window.press("shift-insert", cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-v", cx);
+    });
+    take_written(cx, handle, &factory, "来自剪贴板").await;
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+async fn changing_the_copy_shortcut_frees_ctrl_insert_for_the_terminal(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    cx.update(|cx| {
+        settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| {
+                    settings
+                        .shortcuts
+                        .disable(Shortcut::find("terminal-copy").unwrap());
+                },
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        window.press("ctrl-insert", cx);
+    });
+    take_written(cx, handle, &factory, "\x1b[2;5~").await;
 }
 
 /// 全选 takes the scrollback too, without the blank lines below the text.

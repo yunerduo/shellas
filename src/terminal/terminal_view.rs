@@ -2412,22 +2412,40 @@ pub(crate) fn encode_key(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8
         // these, terminfo's khome and kend (#70).
         "home" => if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec(),
         "end" => if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec(),
-        "insert" => b"\x1b[2~".to_vec(),
-        "delete" => b"\x1b[3~".to_vec(),
-        "pageup" => b"\x1b[5~".to_vec(),
-        "pagedown" => b"\x1b[6~".to_vec(),
+        // The keys xterm numbers after a `~`, F5 on included. A modifier
+        // belongs inside the sequence, as it does for the arrows: Ctrl+Insert
+        // typed a bare Insert's `\e[2~` into the shell, which is how
+        // `^[[2~` got into the input line.
+        "insert" | "delete" | "pageup" | "pagedown" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10"
+        | "f11" | "f12" => {
+            let number = match key {
+                "insert" => 2,
+                "delete" => 3,
+                "pageup" => 5,
+                "pagedown" => 6,
+                "f5" => 15,
+                "f6" => 17,
+                "f7" => 18,
+                "f8" => 19,
+                "f9" => 20,
+                "f10" => 21,
+                "f11" => 23,
+                _ => 24,
+            };
+            if modifier > 1 {
+                format!("\x1b[{number};{modifier}~").into_bytes()
+            } else {
+                format!("\x1b[{number}~").into_bytes()
+            }
+        }
+        "f1" if modifier > 1 => modified_csi('P'),
+        "f2" if modifier > 1 => modified_csi('Q'),
+        "f3" if modifier > 1 => modified_csi('R'),
+        "f4" if modifier > 1 => modified_csi('S'),
         "f1" => b"\x1bOP".to_vec(),
         "f2" => b"\x1bOQ".to_vec(),
         "f3" => b"\x1bOR".to_vec(),
         "f4" => b"\x1bOS".to_vec(),
-        "f5" => b"\x1b[15~".to_vec(),
-        "f6" => b"\x1b[17~".to_vec(),
-        "f7" => b"\x1b[18~".to_vec(),
-        "f8" => b"\x1b[19~".to_vec(),
-        "f9" => b"\x1b[20~".to_vec(),
-        "f10" => b"\x1b[21~".to_vec(),
-        "f11" => b"\x1b[23~".to_vec(),
-        "f12" => b"\x1b[24~".to_vec(),
         _ if modifiers.control => {
             let character = keystroke.key_char.as_deref().unwrap_or(key);
             let byte = character.as_bytes().first().copied()?;
@@ -2446,7 +2464,35 @@ pub(crate) fn encode_key(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8
         _ if modifiers.alt => keystroke.key_char.as_ref()?.as_bytes().to_vec(),
         _ => return None,
     };
-    if modifiers.alt && !matches!(key, "up" | "down" | "right" | "left" | "home" | "end") {
+    // Alt is its own prefix only for the keys that type something. The
+    // others name it inside the sequence, as xterm does; a prefix would
+    // send Esc twice.
+    let names_modifiers = modifier > 1
+        && matches!(
+            key,
+            "up" | "down"
+                | "right"
+                | "left"
+                | "home"
+                | "end"
+                | "insert"
+                | "delete"
+                | "pageup"
+                | "pagedown"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        );
+    if modifiers.alt && !names_modifiers {
         sequence.insert(0, 0x1b);
     }
     Some(sequence)
@@ -2579,6 +2625,37 @@ mod tests {
             encode_key(&key("shift-up"), TermMode::default()),
             Some(b"\x1b[1;2A".to_vec())
         );
+        assert_eq!(
+            encode_key(&key("ctrl-insert"), TermMode::default()),
+            Some(b"\x1b[2;5~".to_vec())
+        );
+        assert_eq!(
+            encode_key(&key("shift-insert"), TermMode::default()),
+            Some(b"\x1b[2;2~".to_vec())
+        );
+    }
+
+    /// Every key whose sequence xterm gives a modifier keeps it there, so a
+    /// modified key never reaches the shell as the unmodified one.
+    #[test]
+    fn every_key_carries_its_modifiers() {
+        for (name, sequence) in [
+            ("ctrl-delete", "\x1b[3;5~"),
+            ("shift-delete", "\x1b[3;2~"),
+            ("alt-delete", "\x1b[3;3~"),
+            ("ctrl-pageup", "\x1b[5;5~"),
+            ("shift-pagedown", "\x1b[6;2~"),
+            ("ctrl-f1", "\x1b[1;5P"),
+            ("shift-f4", "\x1b[1;2S"),
+            ("ctrl-f5", "\x1b[15;5~"),
+            ("ctrl-f12", "\x1b[24;5~"),
+        ] {
+            assert_eq!(
+                encode_key(&key(name), TermMode::default()),
+                Some(sequence.as_bytes().to_vec()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
