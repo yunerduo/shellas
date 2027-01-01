@@ -35,7 +35,7 @@ DEK ──AES-256-GCM(AAD=b"shellas-doc-v2:<kind>")──> 加解密云端文档
 | --- | --- |
 | [cloud_sync.rs](../src/account/cloud_sync.rs) | 新增 `wrap_dek` / `unwrap_dek`、`seal_with_dek` / `open_with_dek`（AAD 带 kind）、`Dek`（`Zeroizing<[u8; 32]>`，不实现 `Debug`）；`derive_key` 保留用于 KEK 与迁移时读 `crypto=1` |
 | [store.rs](../src/account/store.rs) | 登录后解锁 DEK 并缓存；**删除** `sync_password` 字段、`NeedsSyncPassword` 事件与处理、`set_sync_password`、`write_sync_password` / `resume_sync_password`、`remember_sync_password`（[model.rs](../src/account/model.rs#L87) 的 profile 字段）、`SecretRef::AccountSyncPassword`（[store.rs](../src/account/store.rs#L1833)、[store.rs](../src/account/store.rs#L1855)、[store.rs](../src/account/store.rs#L717)）。删这个变体前先确认波及面：它在 `crates/shellrs-ssh` 的 `SecretRef` 定义里，移动端 FFI 也按同一账户名做了镜像，三处必须一起改，否则编译断或移动端同步失效；`sync_one` 按 `crypto` 分派；改密码重封；新增一次性迁移与恢复码流程 |
-| [service.rs](../src/account/service.rs) | `sync_key` 结构（见契约 4.1，`recovery` 为对象或 `null`）；注册/登录/刷新/`me` 解析；改密码与重置携带；`PUT /me/sync-key` 三模式（`create` / `rewrap` / `rotate_recovery`；`rewrap` 用 `via` 标注是密码还是恢复码解出的 DEK，`rewrap` 与 `rotate_recovery` 需当前密码）；`POST /me/sync-state`（上报 `needs_rewrap`）；`DELETE /sync/documents?crypto=1`（批量清理，带 `confirm`）；文档上传带 `X-Doc-Crypto`、下载读该响应头、409 `latest.crypto`、列表 `crypto` 必需 |
+| [service.rs](../src/account/service.rs) | `sync_key` 结构（见契约 4.1，`recovery` 为对象或 `null`）；注册/登录/刷新/`me` 解析；改密码与重置携带；`PUT /me/sync-key` 四模式（`create` / `rewrap` / `rotate_recovery` / `discard`；`rewrap` 用 `via` 标注是密码还是恢复码解出的 DEK，`rewrap`、`rotate_recovery` 与 `discard` 需当前密码；`discard` 走单独的 `discard_sync_key` 方法，因为它的返回不是一个 `sync_key`）；`POST /me/sync-state`（上报 `needs_rewrap`，仅展示）；`DELETE /sync/documents?crypto=1`（批量清理，带 `confirm`）；文档上传带 `X-Doc-Crypto`、下载读该响应头、409 `latest.crypto`、列表 `crypto` 必需 |
 | [model.rs](../src/account/model.rs) | profile 存 `sync_key` 摘要（是否设置、`set_at`、是否有恢复码、最后一次见到的文档版本）；`account.json` 向前兼容，缺字段按未设置 |
 | [settings_page.rs](../src/account/settings_page.rs) | 删除「同步密码」「记住同步密码」控件（[settings_page.rs](../src/account/settings_page.rs#L264-L267)）与 `set_remember_sync_password` 的调用；改为状态展示与「生成恢复码」「用恢复码恢复」「丢弃并重建」入口 |
 | [secrets/](../src/secrets) | DEK 缓存走系统钥匙串，**按账号隔离**：使用独立键空间（如 `shellas-dek:<account_id>`），**不复用** `SecretRef`（它是按 `user@host:port` / 路径归类的，语义不同）；钥匙串不可用时只留内存。**不做内核密钥环回退**（仓库无 keyutils 实现，若要做单独立项） |
@@ -87,19 +87,31 @@ DEK ──AES-256-GCM(AAD=b"shellas-doc-v2:<kind>")──> 加解密云端文档
 | 已解锁 | DEK 在内存/钥匙串 | 正常同步，写 `crypto=2` |
 | 已设置未解锁 | 有对象但本地无 DEK | 同步入口置灰，提示"重新登录一次以解锁"，不弹陌生密码框 |
 | 迁移窗口 | 存在 `crypto=1` 文档且已设置 DEK | 提供一次性迁移入口；`dek_version=1` 后不再写 `crypto=1` |
-| 封装失配 | 对象存在但当前密码解不开 | 上报 `dek_state='needs_rewrap'` 并标红，给"用恢复码恢复"入口；期间**本机停止上传 `crypto=2` 文档**。拦截只放客户端，服务端不会因该状态拒绝写入（避免误伤换回健康设备后仍被拒） |
+| 封装失配 | 对象存在、当前密码解不开**且本机钥匙串也没有可用的 DEK** | 上报 `dek_state='needs_rewrap'` 并标红，给"用恢复码恢复"与"丢弃并重建"两个入口；本机没有 DEK，自然写不了 `crypto=2` |
 | 数据已清除 | 登录响应 `sync_key=null` 且云端文档为空 | 提示已清除，重新生成后从本机上传 |
+
+> **`needs_rewrap` 只做展示，不参与任何门控。** 它描述的是云端那份封装，不是本机的能力：服务端记录的 `dek_state` 是别的设备上报的、可能已经过期的判断，拿它拦住上传会把一台还能用的机器一起锁死。真正让本机写不了 `crypto=2` 的事实只有一个——本地没有 DEK。
 
 ### 5.1 封装失配的恢复步骤
 
-触发：`sync_key` 是对象，但用当前登录密码解不开（换机、忘记密码后重置、两台设备并发迁移落败且密码已改）。
+触发：`sync_key` 是对象，用当前登录密码解不开，**并且本机钥匙串里也没有可用 DEK**。只满足前一半不算失配：登录本身就证明了这份口令是对的，此时本机还有能用的 DEK 就该继续用，并顺手把云端封装修好。
 
-1. 立刻停止任何 `crypto=2` 上传（不允许覆盖别人能解的版本），置同步入口为"需要恢复"。
-2. `POST /me/sync-state` 上报 `needs_rewrap`，让管理台标红。
-3. 界面给出两个动作：**用恢复码恢复**（输入归一化后的恢复码 → 解出 DEK → **要求再输入当前登录密码** → `PUT /me/sync-key` `mode=rewrap` `via=recovery` 重新封装（服务端复核密码，防只凭令牌操作）→ 上报 `state=""` → 恢复同步）；**重设登录密码**（打开「忘记密码」，重置时勾选清除云端数据，走 `POST /auth/password/reset` 带 `confirm_clear=true`，服务端清文档并把 `dek_version` 归 0）。
-4. 两个动作都不做时，账号保持只读：只能看到云端版本号与时间，不能读写文档。
+登录 / 解锁的顺序（`AccountStore::login`）：
 
-**「丢弃并重建」在失配状态下不出现，这是有意的。** 丢弃重建要先把云端文档换成 `crypto=2`，这一步需要 DEK；失配的定义就是本机拿不到 DEK，所以那个入口只会把用户送回同一句错误。服务端目前也没有面向用户的「作废同步密钥」接口：`PUT /me/sync-key` 的 `create` 要求 `dek_version=0`、`rewrap` 只换封装，`DELETE /sync/documents` 只接受 `crypto=1`，真正的清空只在后台 `mode=clear` 和用户自助重置（`confirm_clear=true`）里。要让「丢弃并重建」覆盖失配状态，得先在服务端补一个带当前密码校验的「作废密钥并清文档」模式。
+1. 用刚输入的登录密码解云端封装，成功即解锁并写缓存（钥匙串按账号隔离）。
+2. 解不开 → 读钥匙串里这个账号的 DEK；有就照常解锁（不判失配、不上报），并用这份**已被登录验证过**的口令 `PUT /me/sync-key` `mode=rewrap`（`via=password`）把云端封装重封回来。重封失败不影响本机继续用，下次登录再试。
+3. 连缓存都没有 → 才是真的失配：`POST /me/sync-state` 上报 `needs_rewrap`，界面置为"封装失配"。
+
+启动时已经登录（`resume`）只看本机有没有缓存的 DEK，不看服务端的 `dek_state`：有就解锁，没有就提示"重新登录一次以解锁"，不弹陌生密码框、也不直接判失配。
+
+失配状态下的两条路：
+
+1. **用恢复码恢复**：输入归一化后的恢复码 → 解出 DEK → **要求再输入当前登录密码** → `PUT /me/sync-key` `mode=rewrap` `via=recovery` 重新封装（服务端复核密码）→ 上报 `state=""` → 恢复同步。
+2. **丢弃并重建**：输入当前登录密码 → 客户端先调 `PUT /me/sync-key` `mode=discard`（服务端复核密码后删掉该账号全部云端文档、清空 `dek_*` / `recovery_*`、`dek_version` 归零，**保留会话**）→ 客户端用同一份已被接受的口令 `mode=create` 建新 DEK 与恢复码 → 上传本机数据为 `crypto=2`。
+
+第三条兜底是重设登录密码（走「忘记密码」，重置时清除云端数据，服务端把 `dek_version` 归 0）。
+
+**口令校验先于封装，三处都要过。** 对话框里手输的登录口令（创建同步密钥、一次性迁移、丢弃并重建）在封装 DEK 之前必须先由服务端判一次：本机不存口令散列，唯一能判定的是服务端，所以借一次登录判定，拿到结果后立刻作废这条临时会话。11-28 那次事故就是跳过了这一步：用户在"创建同步密钥"里输了一串不是登录口令的密码，两边都没报错，DEK 被封在那串密码上，此后每台新设备登录都解不开，只能靠原机的钥匙串续命。丢弃重建这条路不需要额外借登录——`mode=discard` 本身就是服务端在复核口令，口令不对时一个字节都不删。
 
 ## 6. 存量处置（用户决定：解不开就丢弃）
 
@@ -107,7 +119,10 @@ DEK ──AES-256-GCM(AAD=b"shellas-doc-v2:<kind>")──> 加解密云端文档
 2. 迁移需要**两个密码**：旧同步密码（解 `crypto=1`）+ 登录密码（封装新 DEK），缺一不可。
 3. 顺序不可颠倒：先 `PUT /me/sync-key` `mode=create` 抢到密钥，成功后才上传 `crypto=2` 文档。**禁止先传文档再申请密钥**（409 会留下本机解不开的文档）。
 4. 以下任一情况判定"迁不动"，进入丢弃流程：没有旧同步密码、密码不对、任一份文档解不开、`create` 冲突且恢复失败。
-5. 丢弃流程：说明"会删除云端旧配置，其他设备上的旧配置也会失效"→ 勾选确认 → 二次确认 → 调 `DELETE /sync/documents?crypto=1` 带 `confirm`（服务端写 `sync_cleared` 审计）→ 用本机数据以 `crypto=2` 重建上传（若账号尚未设置密钥，`dek_version=0`，先 `mode=create` 建立 DEK，否则写不了 `crypto=2`）。**禁止静默删除。**
+5. 丢弃流程：说明"会删除云端配置，其他设备上的旧配置也会失效"→ 勾选确认 → 二次确认 → 按两种情形之一清空云端 → 用本机数据以 `crypto=2` 重建上传。**禁止静默删除。**
+   - 密钥还能用（本机握着 DEK，或这份登录口令解开了云端封装）：只清旧版副本——调 `DELETE /sync/documents?crypto=1` 带 `confirm`（服务端写 `sync_cleared` 审计）。
+   - 密钥本身已经用不了了（封装失配）：调 `PUT /me/sync-key` `mode=discard` 带 `current_password`，服务端复核口令后删掉全部文档、作废 `dek_*` / `recovery_*`、`dek_version` 归零（写 `sync_key_discarded` + `sync_cleared` 审计），随后 `mode=create` 用同一份口令建新密钥。口令不对时服务端一个字节都不删。
+   - 账号尚未设置密钥（`dek_version=0`）：没有可丢的密钥，验过口令后直接 `mode=create`，再清掉遗留的 `crypto=1` 文档。
 6. 迁移成功后清理作废的 v1 历史版本（`DELETE`），只留最新 v2。
 
 **并发**：两台设备同时迁移，`create` 冲突的一方收到 409 与赢家的 `sync_key`；落败方丢弃本地 DEK，用登录密码解开赢家的封装继续上传；解不开则进入 `needs_rewrap` 并提示恢复码。落败方不得重试 `create`、不得覆盖赢家封装。
@@ -118,7 +133,7 @@ DEK ──AES-256-GCM(AAD=b"shellas-doc-v2:<kind>")──> 加解密云端文档
 
 待定项 4 的结论是"引导可稍后"，因此除账号页常驻入口外，**同步失败/未解锁/失配时**，同步状态区必须直接给出对应动作（迁移 / 重新登录解锁 / 恢复码 / 丢弃重建），不能只显示一句"同步失败"。
 
-同时只留一份：动作归各自的行——同步密钥行给密钥生命周期的动作（生成 / 重新登录解锁 / 一次性迁移 / 丢弃并重建 / 轮换恢复码 / 失配时的重设登录密码），恢复码行给唯一的「用恢复码恢复」，立即同步行只放同步按钮和原因说明。此前三行各放一份，界面上出现过三个「用恢复码恢复」和两个「丢弃并重建」。
+同时只留一份：动作归各自的行——同步密钥行给密钥生命周期的动作（生成 / 重新登录解锁 / 一次性迁移 / 丢弃并重建 / 轮换恢复码 / 失配时的丢弃并重建与重设登录密码），恢复码行给唯一的「用恢复码恢复」，立即同步行只放同步按钮和原因说明。此前三行各放一份，界面上出现过三个「用恢复码恢复」和两个「丢弃并重建」。
 
 ## 8. 兼容与回滚
 
@@ -155,6 +170,6 @@ DEK ──AES-256-GCM(AAD=b"shellas-doc-v2:<kind>")──> 加解密云端文档
 ## 11. 测试要点
 
 - 单元：KEK 封装/解封装往返；AAD 错配必须失败；恢复码封装与登录密码封装解出同一 DEK；`crypto` 分派（1/2）；**不得存在首字节嗅探**（构造首字节恰好等于"版本"的密文，断言仍按标签解密）。
-- 集成（注入式，沿用 `Workspace::new_with_services` 与假服务）：新账号注册即解锁；登录只输一次密码；钥匙串不可用时的降级；`sync_key` 缺失时维持老路径；`needs_rewrap` 停止上传。
+- 集成（注入式，沿用 `Workspace::new_with_services` 与假服务）：新账号注册即解锁；登录只输一次密码；钥匙串不可用时的降级；`sync_key` 缺失时维持老路径；钥匙串有缓存时登录不判失配并重封云端封装；`needs_rewrap` 不参与上传门控。
 - 存量：构造 `crypto=1` 文档的三种结局——迁移成功、密码错误、用户放弃（丢弃重建），断言丢弃路径必经二次确认且不静默删。
 - 回归：`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、`cargo test --lib`、`cargo test --test ui`；移动端若改动需 `scripts/build-android.sh` / `build-ios.sh` 通过。
