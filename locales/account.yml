@@ -330,6 +330,9 @@ account.error.sync_key_required:
 account.error.reauth_failed:
   zh-CN: 当前登录密码不正确，请重新输入。
   en: Current login password is incorrect.
+account.error.sync_key_unwrap_failed:
+  zh-CN: 登录密码解不开云端同步密钥，这不是输错了密码：这份密钥是用另一个密码封装的。请用恢复码恢复；没有恢复码时，只能重设登录密码并清除云端配置。
+  en: Your login password cannot open the cloud sync key. The key was wrapped with a different password, so retyping it will not help. Recover with your recovery code; without one, the only way is to reset your login password and clear the cloud copy.
 account.error.recovery_immutable:
   zh-CN: 该操作不允许改写恢复码封装，请使用「轮换恢复码」功能。
   en: This operation cannot modify the recovery code wrap; use Rotate recovery code instead.
@@ -606,6 +609,9 @@ account.discard.description:
 account.discard.login_password_hint:
   zh-CN: 账号尚未建立新版同步密钥，请输入当前登录密码以生成新密钥与恢复码。
   en: This account does not have a new sync key yet. Enter your current login password to create one with a recovery code.
+account.discard.unlock_password_hint:
+  zh-CN: 本机没有云端同步密钥，请输入当前登录密码尝试解开。如果密码解不开，会说明原因并给出下一步。
+  en: This computer does not hold the cloud sync key. Enter your current login password to try to open it; if it does not open, you will be told why and what to do next.
 account.discard.confirm_check:
   zh-CN: 我已知晓会删除云端旧配置，且其他设备上的旧配置也会失效
   en: I understand legacy cloud data will be deleted and invalidated on other devices
@@ -892,8 +898,8 @@ settings.account.status.needs_rewrap:
   zh-CN: 封装失配
   en: Key wrap mismatch
 settings.account.status.needs_rewrap_desc:
-  zh-CN: 当前登录密码无法解开云端同步密钥，已停止上传。请用恢复码恢复，或丢弃云端旧配置并重建。
-  en: Current login password cannot unlock the cloud sync key; uploads are paused. Recover with your recovery code or discard and rebuild.
+  zh-CN: 当前登录密码解不开云端同步密钥，已停止上传。用恢复码恢复可保住云端配置；没有恢复码时，只能重设登录密码并清除云端配置。
+  en: Your login password cannot open the cloud sync key, so uploads are paused. Recovering with your recovery code keeps the cloud copy; without one, resetting the login password is the only way, and it clears the cloud copy.
 settings.account.status.legacy_server:
   zh-CN: 兼容模式
   en: Legacy mode
@@ -930,6 +936,9 @@ settings.account.action.migrate:
 settings.account.action.discard_rebuild:
   zh-CN: 丢弃并重建
   en: Discard and rebuild
+settings.account.action.reset_password:
+  zh-CN: 重设登录密码
+  en: Reset login password
 settings.account.action.resolve_rollback:
   zh-CN: 确认版本回退
   en: Review version rollback

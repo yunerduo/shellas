@@ -21,8 +21,8 @@ use super::store::AccountStore;
 use crate::app::{
     ChangeAccountAvatar, ChangeAccountEmail, ChangeAccountPassword, ConfirmCloudRollback,
     CreateSyncKey, DiscardAndRebuildCloudSync, EditAccountNickname, MigrateCloudSync,
-    RecoverWithCode, RegisterAccount, RemoveAccountAvatar, RotateRecoveryCode, SignInAccount,
-    UploadCloudSyncNow,
+    RecoverWithCode, RegisterAccount, RemoveAccountAvatar, ResetAccountPassword,
+    RotateRecoveryCode, SignInAccount, UploadCloudSyncNow,
 };
 use crate::i18n::t;
 use crate::settings::SettingsPanel;
@@ -330,23 +330,14 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                     );
                 }
                 CloudSyncStatus::LockedNeedsRelogin => {
-                    actions = actions
-                        .child(
-                            Button::new("account-relogin-unlock")
-                                .outline()
-                                .label(t!("settings.account.action.relogin"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(SignInAccount), cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("account-recover-with-code")
-                                .outline()
-                                .label(t!("settings.account.action.recover_with_code"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(RecoverWithCode), cx)
-                                }),
-                        );
+                    actions = actions.child(
+                        Button::new("account-relogin-unlock")
+                            .outline()
+                            .label(t!("settings.account.action.relogin"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(SignInAccount), cx)
+                            }),
+                    );
                 }
                 CloudSyncStatus::MigrationRequired => {
                     actions = actions
@@ -368,23 +359,17 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         );
                 }
                 CloudSyncStatus::NeedsRewrap => {
-                    actions = actions
-                        .child(
-                            Button::new("account-recover-with-code")
-                                .primary()
-                                .label(t!("settings.account.action.recover_with_code"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(RecoverWithCode), cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("account-discard-rebuild")
-                                .danger()
-                                .label(t!("settings.account.action.discard_rebuild"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
-                                }),
-                        );
+                    // Losing the recovery code leaves one way out: resetting
+                    // the login password, which clears the cloud copy. The
+                    // recovery code itself is offered by the row below.
+                    actions = actions.child(
+                        Button::new("account-reset-password")
+                            .outline()
+                            .label(t!("settings.account.action.reset_password"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ResetAccountPassword), cx)
+                            }),
+                    );
                 }
                 CloudSyncStatus::Unlocked => {
                     actions = actions.child(
@@ -518,7 +503,10 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
             (t!("settings.account.sync_off"), theme.muted_foreground)
         };
 
-        let mut row = h_flex()
+        // The sync area states why syncing is on hold and, when the only
+        // choice is between two copies, which one wins. What to do about the
+        // key itself lives in the 同步密钥 and 恢复码 rows above, once.
+        let row = h_flex()
             .id("account-sync-status-area")
             .test_support()
             .aria_label(hint.clone())
@@ -534,90 +522,17 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(UploadCloudSyncNow), cx)
                     }),
-            );
-
-        // §7: When sync is blocked, failed, locked, mismatched, or rolled back,
-        // surface the exact actionable recovery button directly in the sync status area.
-        if snapshot.sync_enabled {
-            if snapshot.rollback_detected {
-                row = row.child(
+            )
+            .when(snapshot.sync_enabled && snapshot.rollback_detected, |row| {
+                row.child(
                     Button::new("account-sync-action-rollback")
                         .primary()
                         .label(t!("settings.account.action.resolve_rollback"))
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ConfirmCloudRollback), cx)
                         }),
-                );
-            } else {
-                match snapshot.cloud_sync_status {
-                    CloudSyncStatus::LockedNeedsRelogin => {
-                        row = row.child(
-                            Button::new("account-sync-action-relogin")
-                                .primary()
-                                .label(t!("settings.account.action.relogin"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(SignInAccount), cx)
-                                }),
-                        );
-                    }
-                    CloudSyncStatus::NeedsRewrap => {
-                        row = row
-                            .child(
-                                Button::new("account-sync-action-recover")
-                                    .primary()
-                                    .label(t!("settings.account.action.recover_with_code"))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(RecoverWithCode), cx)
-                                    }),
-                            )
-                            .child(
-                                Button::new("account-sync-action-discard")
-                                    .danger()
-                                    .label(t!("settings.account.action.discard_rebuild"))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(DiscardAndRebuildCloudSync),
-                                            cx,
-                                        )
-                                    }),
-                            );
-                    }
-                    CloudSyncStatus::MigrationRequired => {
-                        row = row
-                            .child(
-                                Button::new("account-sync-action-migrate")
-                                    .primary()
-                                    .label(t!("settings.account.action.migrate"))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(MigrateCloudSync), cx)
-                                    }),
-                            )
-                            .child(
-                                Button::new("account-sync-action-discard")
-                                    .danger()
-                                    .label(t!("settings.account.action.discard_rebuild"))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(
-                                            Box::new(DiscardAndRebuildCloudSync),
-                                            cx,
-                                        )
-                                    }),
-                            );
-                    }
-                    CloudSyncStatus::Unset | CloudSyncStatus::DataCleared => {
-                        row = row.child(
-                            Button::new("account-sync-action-create")
-                                .primary()
-                                .label(t!("settings.account.action.create_key"))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(CreateSyncKey), cx)
-                                }),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
+                )
+            });
 
         v_flex().w_full().min_w_0().gap_2().child(row).child(
             div()

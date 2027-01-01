@@ -48,11 +48,11 @@ use crate::app::{
     OpenExplorerHosts, OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal,
     RecoverWithCode, RefreshBridgeIntegration, RefreshCliIntegration, RegisterAccount,
     RemoveAccountAvatar, RemoveAgentSkill, RemoveBridge, RemoveCliCommand, RenameExplorer,
-    RenameGroup, RenameTerminal, RestartLocalTerminal, RestoreWindow, RotateRecoveryCode,
-    SelectAllTerminal, SendBreak, SetCloudSync, SetFileSizeFormat, ShowOrHideApp, SignInAccount,
-    SignOutAccount, ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTheme, ToolKind,
-    UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut,
-    ZoomTerminalReset,
+    RenameGroup, RenameTerminal, ResetAccountPassword, RestartLocalTerminal, RestoreWindow,
+    RotateRecoveryCode, SelectAllTerminal, SendBreak, SetCloudSync, SetFileSizeFormat,
+    ShowOrHideApp, SignInAccount, SignOutAccount, ToggleHiddenFiles, ToggleHostDetails,
+    ToggleHostPanel, ToggleTheme, ToolKind, UploadCloudSyncNow, ZoomIn, ZoomOut, ZoomReset,
+    ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::assistant::panel::AssistantPanel;
 use crate::bridge::{BridgeIntegration, BridgePaths};
@@ -1809,6 +1809,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         open_login_dialog(self.account.clone(), LoginMode::Register, window, cx);
+    }
+
+    fn on_reset_account_password(
+        &mut self,
+        _: &ResetAccountPassword,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open_login_dialog(self.account.clone(), LoginMode::Reset, window, cx);
     }
 
     fn on_sign_out_account(&mut self, _: &SignOutAccount, _: &mut Window, cx: &mut Context<Self>) {
@@ -4533,6 +4542,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_account_settings))
             .on_action(cx.listener(Self::on_sign_in_account))
             .on_action(cx.listener(Self::on_register_account))
+            .on_action(cx.listener(Self::on_reset_account_password))
             .on_action(cx.listener(Self::on_sign_out_account))
             .on_action(cx.listener(Self::on_set_cloud_sync))
             .on_action(cx.listener(Self::on_create_sync_key))

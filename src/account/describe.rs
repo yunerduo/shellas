@@ -112,6 +112,7 @@ pub fn account_error(error: &AccountError) -> SharedString {
         AccountError::RecoveryRequired => t!("account.error.recovery_required"),
         AccountError::SyncKeyRequired => t!("account.error.sync_key_required"),
         AccountError::ReauthFailed => t!("account.error.reauth_failed"),
+        AccountError::SyncKeyUnwrapFailed => t!("account.error.sync_key_unwrap_failed"),
         AccountError::RecoveryImmutable => t!("account.error.recovery_immutable"),
         AccountError::SyncKeyNotApplicable => t!("account.error.sync_key_not_applicable"),
         AccountError::ClearConfirmationRequired => t!("account.error.clear_confirmation_required"),

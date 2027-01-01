@@ -333,6 +333,9 @@ gpui_kit::actions!(
         RotateRecoveryCode,
         /// Open 用恢复码恢复同步密钥对话框.
         RecoverWithCode,
+        /// Open 忘记密码, the only way to clear a cloud sync key this
+        /// computer cannot unwrap when the recovery code is lost.
+        ResetAccountPassword,
         /// Open 一次性迁移旧版云同步对话框.
         MigrateCloudSync,
         /// Open 丢弃云端旧配置并重建对话框 (with checkbox + second confirmation).

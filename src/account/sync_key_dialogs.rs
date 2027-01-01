@@ -761,7 +761,9 @@ struct DiscardRebuildForm {
     account: Entity<AccountStore>,
     local_settings: Option<Vec<u8>>,
     local_hosts: Vec<u8>,
-    needs_login_password: bool,
+    /// What the login password is for, or `None` when nothing has to be typed:
+    /// the DEK is already here.
+    password_hint: Option<SharedString>,
     login_password: Entity<InputState>,
     confirmed: bool,
     error: Option<SharedString>,
@@ -775,15 +777,25 @@ impl DiscardRebuildForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let needs_login_password =
-            matches!(account.read(cx).server_sync_key(), ServerSyncKey::Unset)
-                || !account.read(cx).has_dek();
+        let password_hint = {
+            let account = account.read(cx);
+            if matches!(account.server_sync_key(), ServerSyncKey::Unset) {
+                // The password becomes the wrap of the key created here.
+                Some(t!("account.discard.login_password_hint"))
+            } else if !account.has_dek() {
+                // A key exists on the server; the password is tried against
+                // it, and may well not open it.
+                Some(t!("account.discard.unlock_password_hint"))
+            } else {
+                None
+            }
+        };
         let login_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         Self {
             account,
             local_settings,
             local_hosts,
-            needs_login_password,
+            password_hint,
             login_password,
             confirmed: false,
             error: None,
@@ -794,7 +806,7 @@ impl DiscardRebuildForm {
         if !self.confirmed {
             return false;
         }
-        let login_password = if self.needs_login_password {
+        let login_password = if self.password_hint.is_some() {
             let pw = Zeroizing::new(self.login_password.read(cx).value().to_string());
             if pw.is_empty() {
                 self.error = Some(t!("account.form.password.empty"));
@@ -854,7 +866,7 @@ impl Render for DiscardRebuildForm {
                 theme.warning,
                 theme.radius,
             ))
-            .when(self.needs_login_password, |view| {
+            .when_some(self.password_hint.clone(), |view, hint| {
                 view.child(
                     div()
                         .w_full()
@@ -862,7 +874,7 @@ impl Render for DiscardRebuildForm {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .whitespace_normal()
-                        .child(t!("account.discard.login_password_hint")),
+                        .child(hint),
                 )
                 .child(
                     Form::new().child(

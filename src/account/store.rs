@@ -1474,7 +1474,7 @@ impl AccountStore {
         let kek = cloud_sync::derive_key(current_password, &sync_key.salt)
             .map_err(|error| AccountError::Server(error.to_string()))?;
         let dek = cloud_sync::unwrap_dek(&kek, &sync_key.ciphertext)
-            .map_err(|_| AccountError::ReauthFailed)?;
+            .map_err(|_| AccountError::SyncKeyUnwrapFailed)?;
         rewrap_dek_for_password(&dek, new_password).map(Some)
     }
 
@@ -1900,7 +1900,7 @@ impl AccountStore {
                         cx.emit(AccountEvent::SyncKeyOperationFinished {
                             operation: SyncKeyOp::Migrate,
                             result: if migrated.needs_rewrap {
-                                Err(AccountError::ReauthFailed)
+                                Err(AccountError::SyncKeyUnwrapFailed)
                             } else {
                                 Ok(())
                             },
@@ -1986,7 +1986,7 @@ impl AccountStore {
                         cx.emit(AccountEvent::SyncKeyOperationFinished {
                             operation: SyncKeyOp::DiscardAndRebuild,
                             result: if rebuilt.needs_rewrap {
-                                Err(AccountError::ReauthFailed)
+                                Err(AccountError::SyncKeyUnwrapFailed)
                             } else {
                                 Ok(())
                             },
@@ -3181,9 +3181,14 @@ fn migrate_legacy_blocking(
 }
 
 /// Blocking discard & rebuild flow (contract §5 & client §6):
-/// 1. `DELETE /sync/documents?crypto=1` (`{"confirm": true}`).
-/// 2. If `dek_version == 0`, create DEK first (`mode=create`).
+/// 1. Settle the key this computer will write with: the one it already holds,
+///    or a freshly created DEK.
+/// 2. `DELETE /sync/documents?crypto=1` (`{"confirm": true}`).
 /// 3. Upload local data as `crypto=2`.
+///
+/// The key comes first on purpose: a password that cannot open the existing
+/// wrap stops the flow before anything is deleted, instead of leaving the
+/// cloud half cleared with no key to rebuild it.
 #[allow(clippy::too_many_arguments)]
 fn discard_and_rebuild_blocking(
     service: &SharedAccountService,
@@ -3196,8 +3201,6 @@ fn discard_and_rebuild_blocking(
     local_settings: Option<Vec<u8>>,
     local_hosts: Vec<u8>,
 ) -> Result<MigrationOutcome, AccountError> {
-    service.clear_legacy_documents(token)?;
-
     let (server_key, dek, issued_recovery) = match (existing_key, existing_dek) {
         (ServerSyncKey::Set(sk), Some(dek)) => (sk.clone(), dek, None),
         (ServerSyncKey::Set(sk), None) => {
@@ -3208,17 +3211,11 @@ fn discard_and_rebuild_blocking(
                 .and_then(|kek| cloud_sync::unwrap_dek(&kek, &sk.ciphertext))
             {
                 Ok(dek) => (sk.clone(), dek, None),
-                Err(_) => {
-                    let _ = service.report_sync_state(token, "needs_rewrap");
-                    return Ok(MigrationOutcome {
-                        server_key: sk.clone(),
-                        dek: None,
-                        issued_recovery: None,
-                        needs_rewrap: true,
-                        settings_version: None,
-                        hosts_version: None,
-                    });
-                }
+                // Discarding cannot help here: the cloud key stays wrapped
+                // with the password this computer does not have, and the
+                // server refuses to drop a `crypto=2` key on a client's word.
+                // Say so instead of blaming the password.
+                Err(_) => return Err(AccountError::SyncKeyUnwrapFailed),
             }
         }
         _ => {
@@ -3240,23 +3237,15 @@ fn discard_and_rebuild_blocking(
                         .and_then(|kek| cloud_sync::unwrap_dek(&kek, &winner_key.ciphertext))
                     {
                         Ok(winner_dek) => (winner_key, winner_dek, None),
-                        Err(_) => {
-                            let _ = service.report_sync_state(token, "needs_rewrap");
-                            return Ok(MigrationOutcome {
-                                server_key: winner_key,
-                                dek: None,
-                                issued_recovery: None,
-                                needs_rewrap: true,
-                                settings_version: None,
-                                hosts_version: None,
-                            });
-                        }
+                        Err(_) => return Err(AccountError::SyncKeyUnwrapFailed),
                     }
                 }
                 Err(error) => return Err(error),
             }
         }
     };
+
+    service.clear_legacy_documents(token)?;
 
     let encoded = dek.to_base64();
     let _ = dek_cache.set(username, encoded.as_str());
@@ -3696,5 +3685,132 @@ mod tests {
         let uploaded = fake.uploaded_body.lock().unwrap().clone().unwrap();
         let decrypted = cloud_sync::open_with_dek(&winner_dek, SyncKind::Hosts, &uploaded).unwrap();
         assert_eq!(decrypted, br#"{"hosts":[]}"#);
+    }
+
+    #[test]
+    fn a_key_that_the_login_password_does_not_open_is_not_reported_as_a_wrong_password() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::cloud_sync::{self, Dek};
+        use super::super::service::{
+            AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+            ListedDocument, MeReply, RegisterReply, ServerSyncKey, SharedAccountService, SyncKey,
+            SyncKeyRequest, SyncKeyUpload, SyncKind, UploadError,
+        };
+        use crate::secrets::InMemoryDekCache;
+
+        // The cloud copy is wrapped with the password the account had
+        // before it was changed elsewhere: exactly the state the settings
+        // page shows as 封装失配.
+        let dek = Dek::generate();
+        let salt = cloud_sync::generate_salt();
+        let old_kek = cloud_sync::derive_key("OldPassword#2025", &salt).unwrap();
+        let key = SyncKey {
+            version: 1,
+            ciphertext: cloud_sync::wrap_dek(&old_kek, &dek).unwrap(),
+            salt,
+            recovery: None,
+            set_at: "2026-12-31T00:00:00Z".into(),
+        };
+
+        #[derive(Default)]
+        struct Counting {
+            cleared: AtomicUsize,
+        }
+
+        impl AccountService for Counting {
+            fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
+                unimplemented!()
+            }
+            fn register(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&SyncKeyUpload>,
+            ) -> Result<RegisterReply, AccountError> {
+                unimplemented!()
+            }
+            fn request_email_code(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn request_password_code(&self, _: &str) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&SyncKeyUpload>,
+                _: bool,
+            ) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+            fn me(&self, _: &str) -> Result<MeReply, AccountError> {
+                unimplemented!()
+            }
+            fn logout(&self, _: &str) -> Result<(), AccountError> {
+                Ok(())
+            }
+            fn list_documents(&self, _: &str) -> Result<Vec<ListedDocument>, AccountError> {
+                Ok(Vec::new())
+            }
+            fn put_sync_key(&self, _: &str, _: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+                unimplemented!()
+            }
+            fn upload_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: Vec<u8>,
+                _: &str,
+                _: Option<i64>,
+                _: u8,
+            ) -> Result<DocumentReply, UploadError> {
+                unimplemented!()
+            }
+            fn download_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<DownloadedDocument, AccountError> {
+                unimplemented!()
+            }
+            fn clear_legacy_documents(&self, _: &str) -> Result<(), AccountError> {
+                self.cleared.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let fake = Arc::new(Counting::default());
+        let service: SharedAccountService = fake.clone();
+        let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+
+        let result = super::discard_and_rebuild_blocking(
+            &service,
+            "tok",
+            "alice",
+            &ServerSyncKey::Set(key),
+            None,
+            &cache,
+            Some("NewPassword#2026"),
+            None,
+            br#"{"hosts":[]}"#.to_vec(),
+        );
+
+        // The password is right; the wrap is not. Saying "密码不正确" would
+        // send the user round the same circle, so the error names the wrap.
+        assert!(matches!(result, Err(AccountError::SyncKeyUnwrapFailed)));
+        // And nothing was deleted on the way to learning that.
+        assert_eq!(fake.cleared.load(Ordering::SeqCst), 0);
     }
 }

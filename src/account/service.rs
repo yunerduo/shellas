@@ -292,6 +292,11 @@ pub enum AccountError {
     SyncKeyRequired,
     /// `401 reauth_failed`: `current_password` verification failed on `rewrap`/`rotate_recovery`.
     ReauthFailed,
+    /// The login password does not open the account's sync key wrap. Not a
+    /// typo: the key was wrapped with another password, so only the recovery
+    /// code can open it. Kept apart from [`Self::ReauthFailed`] so the user is
+    /// not told to retype a password that is in fact right.
+    SyncKeyUnwrapFailed,
     /// `409 recovery_immutable`: attempted to alter `recovery_*` outside `rotate_recovery`.
     RecoveryImmutable,
     /// `409 sync_key_not_applicable`: reset with `sync_key` on a `dek_version=0` account.

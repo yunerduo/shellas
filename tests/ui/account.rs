@@ -893,16 +893,21 @@ mod dek_sync_ui {
             assert!(guard.uploaded_cryptos.is_empty());
         }
 
-        // Settings page shows the recovery action in both the key status row
-        // and the sync status area.
+        // The recovery action appears once, on the 恢复码 row. The key row
+        // offers the password reset, which is the only way out without a
+        // recovery code; discard cannot work here, so it is not offered.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
                 window.find("account-sync-key-status").label(),
                 Some("封装失配")
             );
-            assert!(window.find("account-recover-with-code").visible());
-            assert!(window.try_find("account-sync-action-recover").is_some());
+            assert!(window.find("account-recovery-entry").visible());
+            assert!(window.find("account-reset-password").visible());
+            assert!(window.try_find("account-discard-rebuild").is_none());
+            assert!(window.try_find("account-recover-with-code").is_none());
+            assert!(window.try_find("account-sync-action-recover").is_none());
+            assert!(window.try_find("account-sync-action-discard").is_none());
             window.dispatch_action(Box::new(RecoverWithCode), cx);
         })
         .unwrap();
