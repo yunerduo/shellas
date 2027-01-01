@@ -401,6 +401,13 @@ pub trait AccountService: Send + Sync + 'static {
     ) -> Result<SyncKey, AccountError> {
         Err(AccountError::NotSupported)
     }
+    /// `PUT /api/v1/me/sync-key` `mode=discard`: 服务端先复核当前登录口令，
+    /// 再删掉本账号全部云端文档、清空 `dek_*` / `recovery_*` 并把
+    /// `dek_version` 归零。会话保留，调用方随即用同一份口令 `mode=create`
+    /// 重建密钥。口令不对时服务端一个字节都不删。
+    fn discard_sync_key(&self, _token: &str, _current_password: &str) -> Result<(), AccountError> {
+        Err(AccountError::NotSupported)
+    }
     /// `POST /api/v1/me/sync-state`: report `"needs_rewrap"` or `""`.
     fn report_sync_state(&self, _token: &str, _state: &str) -> Result<(), AccountError> {
         Err(AccountError::NotSupported)
@@ -1045,6 +1052,20 @@ impl AccountService for HttpAccountService {
         let key_value = value.get("sync_key").unwrap_or(&value);
         serde_json::from_value(key_value.clone())
             .map_err(|error| AccountError::Decode(error.to_string()))
+    }
+
+    fn discard_sync_key(&self, token: &str, current_password: &str) -> Result<(), AccountError> {
+        let request = self
+            .authorized(reqwest::Method::PUT, "/api/v1/me/sync-key", token)
+            .json(&serde_json::json!({
+                "mode": "discard",
+                "current_password": current_password,
+            }));
+        let (status, body) = self.call(request)?;
+        if !status.is_success() {
+            return Err(error_from(status, &body));
+        }
+        Ok(())
     }
 
     fn report_sync_state(&self, token: &str, state: &str) -> Result<(), AccountError> {

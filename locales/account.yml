@@ -331,8 +331,8 @@ account.error.reauth_failed:
   zh-CN: 当前登录密码不正确，请重新输入。
   en: Current login password is incorrect.
 account.error.sync_key_unwrap_failed:
-  zh-CN: 登录密码解不开云端同步密钥，这不是输错了密码：这份密钥是用另一个密码封装的。请用恢复码恢复；没有恢复码时，只能重设登录密码并清除云端配置。
-  en: Your login password cannot open the cloud sync key. The key was wrapped with a different password, so retyping it will not help. Recover with your recovery code; without one, the only way is to reset your login password and clear the cloud copy.
+  zh-CN: 登录密码解不开云端同步密钥，这不是输错了密码：这份密钥是用另一个密码封装的。请用恢复码恢复；没有恢复码时，只能在账号设置里丢弃云端配置并用本机重建（或重设登录密码，会清除云端配置）。
+  en: Your login password cannot open the cloud sync key. The key was wrapped with a different password, so retyping it will not help. Recover with your recovery code; without one, discard the cloud copy and rebuild from this computer in account settings (or reset the login password, which clears the cloud copy).
 account.error.recovery_immutable:
   zh-CN: 该操作不允许改写恢复码封装，请使用「轮换恢复码」功能。
   en: This operation cannot modify the recovery code wrap; use Rotate recovery code instead.
@@ -438,11 +438,11 @@ account.notify.migrated:
   zh-CN: 已完成一次性迁移，云端配置已升级为新版加密。
   en: Migration complete. Cloud data has been upgraded to the new encryption.
 account.notify.discarded_rebuilt:
-  zh-CN: 已清除云端旧配置并用本机数据重建同步。
-  en: Legacy cloud data discarded and rebuilt from this computer.
+  zh-CN: 已丢弃云端配置并用本机数据重建，新的恢复码会单独显示。
+  en: The cloud copy was discarded and rebuilt from this computer; the new recovery code is shown separately.
 account.notify.needs_rewrap:
-  zh-CN: 云同步密钥封装失配，已停止上传。请打开账号设置用恢复码恢复或丢弃重建。
-  en: Cloud sync key wrap mismatch. Uploads paused; open account settings to recover with your recovery code or discard and rebuild.
+  zh-CN: 云端同步密钥解不开，这台电脑暂时无法上传。请打开账号设置：用恢复码恢复，或丢弃云端配置并用本机重建。
+  en: The cloud sync key cannot be opened, so this computer cannot upload. Open account settings to recover with your recovery code, or discard the cloud copy and rebuild.
 account.notify.migration_required:
   zh-CN: 检测到旧版云端同步配置，请打开账号设置完成一次性迁移或丢弃重建。
   en: Legacy cloud sync data detected. Open account settings to migrate or discard and rebuild.
@@ -601,29 +601,32 @@ account.migrate.forgot_old:
   en: Forgot old password, discard and rebuild…
 
 account.discard.title:
-  zh-CN: 丢弃云端旧配置并重建
-  en: Discard legacy cloud data and rebuild
+  zh-CN: 丢弃云端配置并重建
+  en: Discard the cloud copy and rebuild
 account.discard.description:
-  zh-CN: 该操作会删除云端全部旧版同步配置，其他设备上的旧配置也会失效，随后用这台电脑的当前配置重新加密上传。
-  en: This will delete all legacy cloud sync data, invalidating legacy copies on other devices, and rebuild the cloud from this computer.
+  zh-CN: 该操作会删除云端全部同步配置（含旧版文档与云端密钥），其他设备上缓存的旧密钥随之失效；随后用这台电脑的当前配置重新加密上传，并给出新的恢复码。这台电脑上的主机与设置不会被删除。
+  en: This deletes every cloud sync copy (legacy documents and the cloud key), invalidating the old key cached on other devices, then re-uploads this computer's current data and issues a new recovery code. Hosts and settings on this computer are left alone.
 account.discard.login_password_hint:
-  zh-CN: 账号尚未建立新版同步密钥，请输入当前登录密码以生成新密钥与恢复码。
-  en: This account does not have a new sync key yet. Enter your current login password to create one with a recovery code.
+  zh-CN: 账号尚未建立新版同步密钥，请输入当前登录密码以生成新密钥与恢复码。服务端会先核验这个密码。
+  en: This account has no new sync key yet. Enter your current login password to create one with a recovery code; the server checks it first.
 account.discard.unlock_password_hint:
-  zh-CN: 本机没有云端同步密钥，请输入当前登录密码尝试解开。如果密码解不开，会说明原因并给出下一步。
-  en: This computer does not hold the cloud sync key. Enter your current login password to try to open it; if it does not open, you will be told why and what to do next.
+  zh-CN: 本机没有云端同步密钥，请输入当前登录密码。能解开就沿用云端密钥，只清掉旧版文档；解不开就按丢弃处理，删掉云端配置后用这份密码重建。
+  en: This computer does not hold the cloud sync key. Enter your current login password. If it opens the key, the key is kept and only legacy documents are cleared; if it does not, the cloud copy is discarded and rebuilt with this password.
+account.discard.rewrap_password_hint:
+  zh-CN: 云端同步密钥解不开，唯一能保住数据的是恢复码；没有恢复码就只能丢弃。请输入当前登录密码：服务端先核验，通过后删除云端配置、作废旧密钥，并用这份密码建立新密钥与恢复码。密码不对则什么都不删。
+  en: "The cloud sync key cannot be opened; a recovery code is the only way to keep the data, and without one the cloud copy has to go. Enter your current login password: the server checks it first, then deletes the cloud copy, voids the old key and creates a new one with this password. A wrong password deletes nothing."
 account.discard.confirm_check:
-  zh-CN: 我已知晓会删除云端旧配置，且其他设备上的旧配置也会失效
-  en: I understand legacy cloud data will be deleted and invalidated on other devices
+  zh-CN: 我已知晓会删除云端配置，其他设备上的旧密钥也会失效
+  en: I understand the cloud copy will be deleted and old keys on other devices will stop working
 account.discard.commit:
   zh-CN: 丢弃并重建
   en: Discard and rebuild
 account.discard.second_confirm_title:
-  zh-CN: 确认永久删除云端旧配置？
-  en: Permanently delete legacy cloud data?
+  zh-CN: 确认永久删除云端配置？
+  en: Permanently delete the cloud copy?
 account.discard.second_confirm_desc:
-  zh-CN: 云端旧版同步数据将被立即删除且无法撤销，随后会用本机数据重建云端配置。是否继续？
-  en: Legacy cloud sync data will be permanently deleted and cannot be undone, then rebuilt from this computer. Continue?
+  zh-CN: 云端同步配置将被立即删除且无法撤销，随后会用本机数据重建。是否继续？
+  en: The cloud sync copy will be deleted immediately and cannot be undone, then rebuilt from this computer. Continue?
 account.discard.second_confirm_ok:
   zh-CN: 确认删除并重建
   en: Delete and rebuild
@@ -898,8 +901,8 @@ settings.account.status.needs_rewrap:
   zh-CN: 封装失配
   en: Key wrap mismatch
 settings.account.status.needs_rewrap_desc:
-  zh-CN: 当前登录密码解不开云端同步密钥，已停止上传。用恢复码恢复可保住云端配置；没有恢复码时，只能重设登录密码并清除云端配置。
-  en: Your login password cannot open the cloud sync key, so uploads are paused. Recovering with your recovery code keeps the cloud copy; without one, resetting the login password is the only way, and it clears the cloud copy.
+  zh-CN: 当前登录密码解不开云端同步密钥，这台电脑无法上传。用恢复码恢复可保住云端配置；没有恢复码时，可以丢弃云端配置并用本机重建，或重设登录密码（会清除云端配置）。
+  en: Your login password cannot open the cloud sync key, so this computer cannot upload. Recovering with your recovery code keeps the cloud copy; without one, discard the cloud copy and rebuild from this computer, or reset the login password (which clears the cloud copy).
 settings.account.status.legacy_server:
   zh-CN: 兼容模式
   en: Legacy mode

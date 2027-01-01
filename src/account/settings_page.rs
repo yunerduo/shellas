@@ -359,17 +359,25 @@ fn cloud_group(account: &Entity<AccountStore>) -> SettingGroup {
                         );
                 }
                 CloudSyncStatus::NeedsRewrap => {
-                    // Losing the recovery code leaves one way out: resetting
-                    // the login password, which clears the cloud copy. The
-                    // recovery code itself is offered by the row below.
-                    actions = actions.child(
-                        Button::new("account-reset-password")
-                            .outline()
-                            .label(t!("settings.account.action.reset_password"))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ResetAccountPassword), cx)
-                            }),
-                    );
+                    // 两条路：用恢复码把云端封装解出来（恢复码行），或者
+                    // 丢弃云端那份并用本机重建。重设登录密码是最后的兜底。
+                    actions = actions
+                        .child(
+                            Button::new("account-discard-rebuild")
+                                .danger()
+                                .label(t!("settings.account.action.discard_rebuild"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("account-reset-password")
+                                .outline()
+                                .label(t!("settings.account.action.reset_password"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ResetAccountPassword), cx)
+                                }),
+                        );
                 }
                 CloudSyncStatus::Unlocked => {
                     actions = actions.child(

@@ -222,6 +222,8 @@ mod dek_sync_ui {
         legacy_cleared_calls: usize,
         deleted_versions: Vec<(SyncKind, i64)>,
         password_change_sync_keys: Vec<Option<SyncKeyUpload>>,
+        /// How many times `mode=discard` was accepted.
+        discarded: usize,
     }
 
     impl FakeAccountState {
@@ -243,6 +245,7 @@ mod dek_sync_ui {
                 legacy_cleared_calls: 0,
                 deleted_versions: Vec::new(),
                 password_change_sync_keys: Vec::new(),
+                discarded: 0,
             }
         }
 
@@ -524,6 +527,22 @@ mod dek_sync_ui {
                     Ok(updated)
                 }
             }
+        }
+
+        fn discard_sync_key(
+            &self,
+            _token: &str,
+            current_password: &str,
+        ) -> Result<(), AccountError> {
+            let mut state = self.state.lock().unwrap();
+            if state.password != current_password {
+                return Err(AccountError::ReauthFailed);
+            }
+            state.discarded += 1;
+            state.docs.clear();
+            state.sync_key = ServerSyncKey::Unset;
+            state.dek_state.clear();
+            Ok(())
         }
 
         fn report_sync_state(&self, _token: &str, dek_state: &str) -> Result<(), AccountError> {
@@ -893,9 +912,9 @@ mod dek_sync_ui {
             assert!(guard.uploaded_cryptos.is_empty());
         }
 
-        // The recovery action appears once, on the 恢复码 row. The key row
-        // offers the password reset, which is the only way out without a
-        // recovery code; discard cannot work here, so it is not offered.
+        // The recovery action appears once, on the 恢复码 row. The key row now
+        // offers both ways out: discard the cloud copy and rebuild, or reset
+        // the login password (which also clears the cloud copy).
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
@@ -904,7 +923,7 @@ mod dek_sync_ui {
             );
             assert!(window.find("account-recovery-entry").visible());
             assert!(window.find("account-reset-password").visible());
-            assert!(window.try_find("account-discard-rebuild").is_none());
+            assert!(window.find("account-discard-rebuild").visible());
             assert!(window.try_find("account-recover-with-code").is_none());
             assert!(window.try_find("account-sync-action-recover").is_none());
             assert!(window.try_find("account-sync-action-discard").is_none());
@@ -940,6 +959,154 @@ mod dek_sync_ui {
                 .iter()
                 .any(|s| s.is_empty())
         );
+    }
+
+    /// 本机钥匙串里还有能用的 DEK 时，云端封装解不开不算失配：照常解锁，并用刚被
+    /// 登录验证过的口令把云端封装重封回来，别的设备才解得开。
+    #[gpui_kit::test]
+    fn login_prefers_the_cached_dek_and_rewraps_the_cloud_wrap(cx: &mut TestAppContext) {
+        let (handle, workspace) = open_workspace(cx);
+        // 云端那份用另一串密码封装，正是 11-28 那次事故留下的状态。
+        let (dek, _code, stale_key) = build_sync_key_for("SomeOtherPassword");
+        let mut fake = FakeAccountState::new("carol", "NewPassword#2026");
+        fake.sync_key = ServerSyncKey::Set(stale_key.clone());
+        let (service, state) = FakeAccountService::new(fake);
+        let cache: shellrs::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+        cache
+            .set("carol", dek.to_base64().as_str())
+            .expect("cache the dek");
+        attach_fake_account(cx, &workspace, service, cache);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(SignInAccount), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("account-username", cx);
+            window.input("carol", cx);
+            window.click("account-password", cx);
+            window.input("NewPassword#2026", cx);
+            window.click("account-commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let snap = workspace.read(cx).account().read(cx).snapshot();
+            assert!(snap.signed_in);
+            assert!(snap.dek_unlocked, "钥匙串里的 DEK 应该直接解锁");
+            assert_eq!(snap.cloud_sync_status, CloudSyncStatus::Unlocked);
+        })
+        .unwrap();
+
+        let guard = state.lock().unwrap();
+        // 本机开得了，就不该对外报失配，把别的设备一起按住。
+        assert!(!guard.reported_states.iter().any(|s| s == "needs_rewrap"));
+        // 云端封装已按刚验过的口令重封：换台设备登录解得开同一份 DEK。
+        let ServerSyncKey::Set(rewrapped) = &guard.sync_key else {
+            panic!("sync key should still be set");
+        };
+        assert_ne!(rewrapped.ciphertext, stale_key.ciphertext);
+        let kek = cloud_sync::derive_key("NewPassword#2026", &rewrapped.salt).unwrap();
+        assert!(cloud_sync::unwrap_dek(&kek, &rewrapped.ciphertext).unwrap() == dek);
+    }
+
+    /// 失配状态下「丢弃并重建」真的能走通：服务端验口令、清空云端，客户端用同一份
+    /// 口令建新密钥，再把本机数据传上去。
+    #[gpui_kit::test]
+    fn discard_rebuild_clears_an_unopenable_cloud_copy(cx: &mut TestAppContext) {
+        let (handle, workspace) = open_workspace(cx);
+        let (_dek, _code, stale_key) = build_sync_key_for("SomeOtherPassword");
+        let mut fake = FakeAccountState::new("carol", "NewPassword#2026");
+        fake.sync_key = ServerSyncKey::Set(stale_key);
+        // 云端还有一份旧文档，丢弃之后必须一起消失。
+        fake.put_doc(SyncKind::Hosts, 2, b"old ciphertext".to_vec());
+        let (service, state) = FakeAccountService::new(fake);
+        attach_fake_account(
+            cx,
+            &workspace,
+            service,
+            Arc::new(InMemoryDekCache::default()),
+        );
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(SignInAccount), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("account-username", cx);
+            window.input("carol", cx);
+            window.click("account-password", cx);
+            window.input("NewPassword#2026", cx);
+            window.click("account-commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                workspace
+                    .read(cx)
+                    .account()
+                    .read(cx)
+                    .snapshot()
+                    .cloud_sync_status,
+                CloudSyncStatus::NeedsRewrap
+            );
+            window.dispatch_action(Box::new(OpenAccountSettings), cx);
+            window.dispatch_action(Box::new(DiscardAndRebuildCloudSync), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("account-discard-login-password", cx);
+            window.input("NewPassword#2026", cx);
+            window.click("account-discard-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("account-discard-commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let snap = workspace.read(cx).account().read(cx).snapshot();
+            assert_eq!(snap.cloud_sync_status, CloudSyncStatus::Unlocked);
+            assert!(snap.dek_unlocked);
+        })
+        .unwrap();
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.discarded, 1, "应该走服务端的丢弃模式");
+        assert!(guard.sync_key.is_set(), "丢弃之后要建回一份新密钥");
+        // 丢弃已经清空了云端，不必再单独删旧版文档。
+        assert_eq!(guard.legacy_cleared_calls, 0);
+        assert!(guard.uploaded_cryptos.contains(&2));
+        assert!(guard.docs.values().all(|doc| doc.crypto == 2));
     }
 
     #[gpui_kit::test]

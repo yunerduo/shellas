@@ -532,6 +532,45 @@ fn rewrap_dek_for_password(dek: &Dek, new_password: &str) -> Result<SyncKeyUploa
     })
 }
 
+/// Open the account's DEK with a login password. The failure is a mismatched
+/// wrap, not a wrong password: the caller has to tell the two apart itself.
+fn unwrap_dek_with_password(password: &str, sync_key: &SyncKey) -> Result<Dek, AccountError> {
+    let kek = cloud_sync::derive_key(password, &sync_key.salt)
+        .map_err(|error| AccountError::Server(error.to_string()))?;
+    cloud_sync::unwrap_dek(&kek, &sync_key.ciphertext)
+        .map_err(|_| AccountError::SyncKeyUnwrapFailed)
+}
+
+/// The DEK this account left in the keychain slot `shellas-dek:<account>`.
+fn cached_dek(cache: &SharedDekCache, username: &str) -> Option<Dek> {
+    cache
+        .get(username)
+        .ok()
+        .flatten()
+        .and_then(|encoded| Dek::from_base64(encoded.as_str()).ok())
+}
+
+fn cache_dek(cache: &SharedDekCache, username: &str, dek: &Dek) {
+    let encoded = dek.to_base64();
+    let _ = cache.set(username, encoded.as_str());
+}
+
+/// 封装 DEK 之前先确认这份口令**就是登录口令**。
+///
+/// 本机不存口令散列，唯一能判定的是服务端，所以借一次登录判定，拿到结果
+/// 后立刻作废这条临时会话，本机手里的令牌不动。没验过就封装是 11-28 那次
+/// 的事故：对话框里输了一串不是登录口令的密码，两边都没报错，DEK 被封在
+/// 那串密码上，此后每台新设备登录都解不开，只能靠原机的钥匙串续命。
+fn verify_login_password(
+    service: &SharedAccountService,
+    username: &str,
+    password: &str,
+) -> Result<(), AccountError> {
+    let reply = service.login(username, password)?;
+    let _ = service.logout(reply.token.as_str());
+    Ok(())
+}
+
 fn now_unix_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -840,21 +879,13 @@ impl AccountStore {
                     let result = service.me(request.as_str());
                     let unlock = match &result {
                         Ok(me) => match &me.sync_key {
-                            ServerSyncKey::Set(_) => {
-                                if me.dek_state == "needs_rewrap" {
-                                    UnlockOutcome::NeedsRewrap
-                                } else {
-                                    match dek_cache
-                                        .get(&me.username)
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|b64| Dek::from_base64(b64.as_str()).ok())
-                                    {
-                                        Some(dek) => UnlockOutcome::Unlocked(dek),
-                                        None => UnlockOutcome::Locked,
-                                    }
-                                }
-                            }
+                            // 只有本机能不能开这份密钥才算数。服务端记的
+                            // `dek_state` 是别的设备上报的展示字段，一台设备
+                            // 上报失配不该把其他还能用的设备一起锁死。
+                            ServerSyncKey::Set(_) => match cached_dek(&dek_cache, &me.username) {
+                                Some(dek) => UnlockOutcome::Unlocked(dek),
+                                None => UnlockOutcome::Locked,
+                            },
                             ServerSyncKey::Unset => UnlockOutcome::Unset,
                             ServerSyncKey::Unsupported => UnlockOutcome::Locked,
                         },
@@ -894,23 +925,49 @@ impl AccountStore {
                     let (unlock, issued_recovery) = match &mut result {
                         Ok(reply) => match &reply.user.sync_key {
                             ServerSyncKey::Set(sync_key) => {
-                                match cloud_sync::derive_key(password.as_str(), &sync_key.salt)
-                                    .and_then(|kek| {
-                                        cloud_sync::unwrap_dek(&kek, &sync_key.ciphertext)
-                                    }) {
+                                match unwrap_dek_with_password(password.as_str(), sync_key) {
                                     Ok(dek) => {
-                                        let encoded = dek.to_base64();
-                                        let _ =
-                                            dek_cache.set(&reply.user.username, encoded.as_str());
+                                        cache_dek(&dek_cache, &reply.user.username, &dek);
                                         (UnlockOutcome::Unlocked(dek), None)
                                     }
-                                    Err(_) => {
-                                        let _ = service.report_sync_state(
-                                            reply.token.as_str(),
-                                            "needs_rewrap",
-                                        );
-                                        (UnlockOutcome::NeedsRewrap, None)
-                                    }
+                                    // 登录本身就证明了这份口令是对的，那么解不开
+                                    // 只可能是云端封装用了别的口令。本机钥匙串里
+                                    // 还有能用的 DEK 就照常解锁，并顺手把云端封装
+                                    // 重封回来——修好它，别的设备才解得开。
+                                    Err(_) => match cached_dek(&dek_cache, &reply.user.username) {
+                                        Some(dek) => {
+                                            if let Ok(server_key) =
+                                                rewrap_dek_for_password(&dek, password.as_str())
+                                                    .and_then(|upload| {
+                                                        service.put_sync_key(
+                                                            reply.token.as_str(),
+                                                            &SyncKeyRequest::Rewrap {
+                                                                expect_dek_version: 1,
+                                                                current_password: Zeroizing::new(
+                                                                    password.as_str().to_owned(),
+                                                                ),
+                                                                via: RewrapVia::Password,
+                                                                sync_key: upload,
+                                                            },
+                                                        )
+                                                    })
+                                            {
+                                                reply.user.sync_key =
+                                                    ServerSyncKey::Set(server_key);
+                                            }
+                                            cache_dek(&dek_cache, &reply.user.username, &dek);
+                                            (UnlockOutcome::Unlocked(dek), None)
+                                        }
+                                        // 连缓存都没有，才是真的失配：本机没有任何
+                                        // 能开的副本。
+                                        None => {
+                                            let _ = service.report_sync_state(
+                                                reply.token.as_str(),
+                                                "needs_rewrap",
+                                            );
+                                            (UnlockOutcome::NeedsRewrap, None)
+                                        }
+                                    },
                                 }
                             }
                             ServerSyncKey::Unset => {
@@ -1295,7 +1352,10 @@ impl AccountStore {
                 self.legacy_key = Some(key);
             }
             UnlockOutcome::Locked => {
+                // 没有缓存的 DEK，也没试过口令：算不上失配，只是需要重新登录
+                // 一次解锁。别把用户往「清空云端」那条路上推。
                 self.dek = None;
+                self.needs_rewrap = false;
                 self.legacy_key = None;
             }
         }
@@ -1437,7 +1497,8 @@ impl AccountStore {
         self.dek_state = me.dek_state.clone();
         self.sync_enabled = me.sync_enabled;
         self.allow_self_reset = me.allow_self_reset;
-        self.needs_rewrap = me.dek_state == "needs_rewrap";
+        // `needs_rewrap` is decided by what this computer can open; see
+        // `apply_unlock`. The server's `dek_state` above is display only.
         match &me.sync_key {
             ServerSyncKey::Set(sync_key) => {
                 profile.sync_key_configured = true;
@@ -1572,6 +1633,10 @@ impl AccountStore {
     /// Create a DEK (`PUT /api/v1/me/sync-key`, `mode=create`, `expect_dek_version=0`)
     /// for an account whose `sync_key` is currently `null`. Handles concurrent
     /// `409 sync_key_conflict` by adopting the winner's `sync_key`.
+    ///
+    /// The password is checked against the server before it is used to wrap
+    /// anything: this dialog is typed by hand, and a wrong password here used
+    /// to seal the DEK with something nobody would ever type again.
     pub fn create_sync_key(&mut self, login_password: Zeroizing<String>, cx: &mut Context<Self>) {
         let (Some(service), Some(token), Some(username)) = (
             self.services.clone(),
@@ -1584,6 +1649,7 @@ impl AccountStore {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    verify_login_password(&service, &username, login_password.as_str())?;
                     let (dek, recovery_code, upload) =
                         build_fresh_sync_key(login_password.as_str())?;
                     let req = SyncKeyRequest::Create {
@@ -2598,10 +2664,12 @@ impl AccountStore {
     }
 
     /// Resolve the key material allowed for sync right now.
-    /// Strictly refuses any upload when `needs_rewrap`, `!sync_enabled`,
-    /// `rollback_detected`, or DEK is locked.
+    /// Strictly refuses any upload when `!sync_enabled`, `rollback_detected`,
+    /// or the DEK is locked. `needs_rewrap` is deliberately not consulted: it
+    /// only describes the cloud wrap, and the DEK being absent already keeps a
+    /// machine from writing what it cannot read.
     fn sync_key_material(&self) -> Option<SyncKeyMaterial> {
-        if !self.sync_enabled || self.needs_rewrap || self.rollback_detected {
+        if !self.sync_enabled || self.rollback_detected {
             return None;
         }
         match &self.server_sync_key {
@@ -2627,7 +2695,7 @@ impl AccountStore {
         let Some(token) = self.token.clone() else {
             return;
         };
-        if !self.sync_enabled || self.needs_rewrap || self.rollback_detected {
+        if !self.sync_enabled || self.rollback_detected {
             return;
         }
         let Some(key) = self.sync_key_material() else {
@@ -3088,6 +3156,8 @@ fn migrate_legacy_blocking(
             }
         }
         _ => {
+            // 先在服务端验一次口令，再拿它封装新 DEK（见 `verify_login_password`）。
+            verify_login_password(service, username, login_password)?;
             let (fresh_dek, recovery_code, upload) = build_fresh_sync_key(login_password)?;
             let req = SyncKeyRequest::Create {
                 expect_dek_version: 0,
@@ -3180,15 +3250,80 @@ fn migrate_legacy_blocking(
     })
 }
 
-/// Blocking discard & rebuild flow (contract §5 & client §6):
+/// The key a rebuild wrote with: what the server now holds, the DEK this
+/// computer keeps, the one-time recovery code to show, and whether the cloud
+/// copies were already dropped on the way here.
+struct SettledKey {
+    server_key: SyncKey,
+    dek: Dek,
+    issued_recovery: Option<Zeroizing<String>>,
+    cloud_cleared: bool,
+}
+
+/// `mode=create` with a password the server has already verified. A
+/// concurrent `409` means another device claimed the key first: open its wrap
+/// with that same password instead of fighting over it.
+fn create_sync_key_with_password(
+    service: &SharedAccountService,
+    token: &str,
+    password: &str,
+) -> Result<SettledKey, AccountError> {
+    let (dek, recovery_code, upload) = build_fresh_sync_key(password)?;
+    let request = SyncKeyRequest::Create {
+        expect_dek_version: 0,
+        sync_key: upload,
+    };
+    match service.put_sync_key(token, &request) {
+        Ok(server_key) => Ok(SettledKey {
+            server_key,
+            dek,
+            issued_recovery: Some(recovery_code.formatted()),
+            cloud_cleared: false,
+        }),
+        Err(AccountError::SyncKeyConflict(winner)) => {
+            let Some(winner_key) = *winner else {
+                return Err(AccountError::SyncKeyConflict(Box::new(None)));
+            };
+            let dek = unwrap_dek_with_password(password, &winner_key)?;
+            Ok(SettledKey {
+                server_key: winner_key,
+                dek,
+                issued_recovery: None,
+                cloud_cleared: false,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The cloud wrap does not open: void it and start over. `mode=discard` makes
+/// the server verify `password` before it deletes anything, so a typo leaves
+/// the account untouched, and the key created right after is wrapped with a
+/// password the server has just accepted.
+fn discard_and_create_key(
+    service: &SharedAccountService,
+    token: &str,
+    password: &str,
+) -> Result<SettledKey, AccountError> {
+    service.discard_sync_key(token, password)?;
+    let mut settled = create_sync_key_with_password(service, token, password)?;
+    settled.cloud_cleared = true;
+    Ok(settled)
+}
+
+/// Blocking discard & rebuild flow (contract §5.1 & client §6):
 /// 1. Settle the key this computer will write with: the one it already holds,
-///    or a freshly created DEK.
-/// 2. `DELETE /sync/documents?crypto=1` (`{"confirm": true}`).
+///    the one the cloud has and this password opens, or a fresh one.
+/// 2. Clear what is being replaced: `crypto=1` documents only when the key
+///    survives, every document when the key itself is being dropped.
 /// 3. Upload local data as `crypto=2`.
 ///
-/// The key comes first on purpose: a password that cannot open the existing
-/// wrap stops the flow before anything is deleted, instead of leaving the
-/// cloud half cleared with no key to rebuild it.
+/// When the cloud wrap does not open — the state 封装失配 names — the only
+/// way through is `mode=discard`: the server checks the password, drops every
+/// document and voids the key, then this computer builds a new one with that
+/// same password. A wrong password fails there and nothing is deleted, so the
+/// deletion gate is "the server accepted this password", not "we happened to
+/// unwrap the old key".
 #[allow(clippy::too_many_arguments)]
 fn discard_and_rebuild_blocking(
     service: &SharedAccountService,
@@ -3201,54 +3336,48 @@ fn discard_and_rebuild_blocking(
     local_settings: Option<Vec<u8>>,
     local_hosts: Vec<u8>,
 ) -> Result<MigrationOutcome, AccountError> {
-    let (server_key, dek, issued_recovery) = match (existing_key, existing_dek) {
-        (ServerSyncKey::Set(sk), Some(dek)) => (sk.clone(), dek, None),
+    // Settle the key this computer will write with.
+    let settled = match (existing_key, existing_dek) {
+        // 本机已经握着 DEK：密钥不动，只清掉旧版文档。
+        (ServerSyncKey::Set(sk), Some(dek)) => SettledKey {
+            server_key: sk.clone(),
+            dek,
+            issued_recovery: None,
+            cloud_cleared: false,
+        },
+        // 云端有封装、这份口令能打开：沿用云端密钥，同样只清旧版文档。
         (ServerSyncKey::Set(sk), None) => {
-            let Some(password) = login_password else {
-                return Err(AccountError::ReauthFailed);
-            };
-            match cloud_sync::derive_key(password, &sk.salt)
-                .and_then(|kek| cloud_sync::unwrap_dek(&kek, &sk.ciphertext))
-            {
-                Ok(dek) => (sk.clone(), dek, None),
-                // Discarding cannot help here: the cloud key stays wrapped
-                // with the password this computer does not have, and the
-                // server refuses to drop a `crypto=2` key on a client's word.
-                // Say so instead of blaming the password.
-                Err(_) => return Err(AccountError::SyncKeyUnwrapFailed),
+            let password = login_password.ok_or(AccountError::ReauthFailed)?;
+            match unwrap_dek_with_password(password, sk) {
+                Ok(dek) => SettledKey {
+                    server_key: sk.clone(),
+                    dek,
+                    issued_recovery: None,
+                    cloud_cleared: false,
+                },
+                // 解不开：这正是「丢弃并重建」要覆盖的状态。
+                Err(_) => discard_and_create_key(service, token, password)?,
             }
         }
+        // 云端还没有密钥：没有可丢的，验过口令后新建。
         _ => {
-            let Some(password) = login_password else {
-                return Err(AccountError::ReauthFailed);
-            };
-            let (fresh_dek, recovery_code, upload) = build_fresh_sync_key(password)?;
-            let req = SyncKeyRequest::Create {
-                expect_dek_version: 0,
-                sync_key: upload,
-            };
-            match service.put_sync_key(token, &req) {
-                Ok(sk) => (sk, fresh_dek, Some(recovery_code.formatted())),
-                Err(AccountError::SyncKeyConflict(winner)) => {
-                    let Some(winner_key) = *winner else {
-                        return Err(AccountError::SyncKeyConflict(Box::new(None)));
-                    };
-                    match cloud_sync::derive_key(password, &winner_key.salt)
-                        .and_then(|kek| cloud_sync::unwrap_dek(&kek, &winner_key.ciphertext))
-                    {
-                        Ok(winner_dek) => (winner_key, winner_dek, None),
-                        Err(_) => return Err(AccountError::SyncKeyUnwrapFailed),
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            let password = login_password.ok_or(AccountError::ReauthFailed)?;
+            verify_login_password(service, username, password)?;
+            create_sync_key_with_password(service, token, password)?
         }
     };
+    let SettledKey {
+        server_key,
+        dek,
+        issued_recovery,
+        cloud_cleared,
+    } = settled;
 
-    service.clear_legacy_documents(token)?;
+    if !cloud_cleared {
+        service.clear_legacy_documents(token)?;
+    }
 
-    let encoded = dek.to_base64();
-    let _ = dek_cache.set(username, encoded.as_str());
+    cache_dek(dek_cache, username, &dek);
 
     let mut settings_version = None;
     if let Some(settings) = local_settings {
@@ -3360,7 +3489,12 @@ mod tests {
 
         impl AccountService for FakeService {
             fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
-                unimplemented!()
+                // 迁移在建密钥前先借登录校验口令。
+                Ok(AuthReply {
+                    token: zeroize::Zeroizing::new("verify-token".into()),
+                    expires_at: String::new(),
+                    user: MeReply::default(),
+                })
             }
             fn register(
                 &self,
@@ -3561,7 +3695,12 @@ mod tests {
 
         impl AccountService for ConflictService {
             fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
-                unimplemented!()
+                // 迁移在建密钥前先借登录校验口令。
+                Ok(AuthReply {
+                    token: zeroize::Zeroizing::new("verify-token".into()),
+                    expires_at: String::new(),
+                    user: MeReply::default(),
+                })
             }
             fn register(
                 &self,
@@ -3688,7 +3827,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_the_login_password_does_not_open_is_not_reported_as_a_wrong_password() {
+    fn discarding_a_wrap_the_password_does_not_open_deletes_nothing() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3700,9 +3839,7 @@ mod tests {
         };
         use crate::secrets::InMemoryDekCache;
 
-        // The cloud copy is wrapped with the password the account had
-        // before it was changed elsewhere: exactly the state the settings
-        // page shows as 封装失配.
+        // 云端那份是用账号改密码之前的旧口令封的：账号设置里显示为「封装失配」。
         let dek = Dek::generate();
         let salt = cloud_sync::generate_salt();
         let old_kek = cloud_sync::derive_key("OldPassword#2025", &salt).unwrap();
@@ -3715,11 +3852,11 @@ mod tests {
         };
 
         #[derive(Default)]
-        struct Counting {
-            cleared: AtomicUsize,
+        struct Rejecting {
+            discarded: AtomicUsize,
         }
 
-        impl AccountService for Counting {
+        impl AccountService for Rejecting {
             fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
                 unimplemented!()
             }
@@ -3766,6 +3903,11 @@ mod tests {
             fn put_sync_key(&self, _: &str, _: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
                 unimplemented!()
             }
+            fn discard_sync_key(&self, _: &str, _: &str) -> Result<(), AccountError> {
+                self.discarded.fetch_add(1, Ordering::SeqCst);
+                // 服务端先复核口令：这里模拟用户输错了登录密码。
+                Err(AccountError::ReauthFailed)
+            }
             fn upload_document(
                 &self,
                 _: &str,
@@ -3786,12 +3928,11 @@ mod tests {
                 unimplemented!()
             }
             fn clear_legacy_documents(&self, _: &str) -> Result<(), AccountError> {
-                self.cleared.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                unimplemented!()
             }
         }
 
-        let fake = Arc::new(Counting::default());
+        let fake = Arc::new(Rejecting::default());
         let service: SharedAccountService = fake.clone();
         let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
 
@@ -3802,15 +3943,277 @@ mod tests {
             &ServerSyncKey::Set(key),
             None,
             &cache,
-            Some("NewPassword#2026"),
+            Some("WrongPassword#2026"),
             None,
             br#"{"hosts":[]}"#.to_vec(),
         );
 
-        // The password is right; the wrap is not. Saying "密码不正确" would
-        // send the user round the same circle, so the error names the wrap.
-        assert!(matches!(result, Err(AccountError::SyncKeyUnwrapFailed)));
-        // And nothing was deleted on the way to learning that.
-        assert_eq!(fake.cleared.load(Ordering::SeqCst), 0);
+        // 服务端拒了这份口令，就没到下结论的时候：一个字节都没删。
+        assert!(matches!(result, Err(AccountError::ReauthFailed)));
+        assert_eq!(fake.discarded.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn binding_a_new_key_needs_the_login_password_the_server_accepts() {
+        use std::sync::Arc;
+
+        use super::super::service::{
+            AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+            ListedDocument, MeReply, RegisterReply, ServerSyncKey, SharedAccountService, SyncKey,
+            SyncKeyRequest, SyncKeyUpload, SyncKind, UploadError,
+        };
+        use crate::secrets::InMemoryDekCache;
+
+        struct RejectingLogin;
+
+        impl AccountService for RejectingLogin {
+            fn login(&self, _: &str, password: &str) -> Result<AuthReply, AccountError> {
+                // 服务端说这串不是登录口令。
+                Err(AccountError::Credentials(format!(
+                    "rejected {password} as the login password"
+                )))
+            }
+            fn register(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&SyncKeyUpload>,
+            ) -> Result<RegisterReply, AccountError> {
+                unimplemented!()
+            }
+            fn request_email_code(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn request_password_code(&self, _: &str) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&SyncKeyUpload>,
+                _: bool,
+            ) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+            fn me(&self, _: &str) -> Result<MeReply, AccountError> {
+                unimplemented!()
+            }
+            fn logout(&self, _: &str) -> Result<(), AccountError> {
+                Ok(())
+            }
+            fn list_documents(&self, _: &str) -> Result<Vec<ListedDocument>, AccountError> {
+                unimplemented!()
+            }
+            // 口令没过关，任何封装都不该发出去。
+            fn put_sync_key(&self, _: &str, _: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+                unimplemented!()
+            }
+            fn upload_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: Vec<u8>,
+                _: &str,
+                _: Option<i64>,
+                _: u8,
+            ) -> Result<DocumentReply, UploadError> {
+                unimplemented!()
+            }
+            fn download_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<DownloadedDocument, AccountError> {
+                unimplemented!()
+            }
+            fn clear_legacy_documents(&self, _: &str) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+        }
+
+        let service: SharedAccountService = Arc::new(RejectingLogin);
+        let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+
+        let result = super::discard_and_rebuild_blocking(
+            &service,
+            "tok",
+            "alice",
+            &ServerSyncKey::Unset,
+            None,
+            &cache,
+            Some("TypoPassword#2026"),
+            None,
+            br#"{"hosts":[]}"#.to_vec(),
+        );
+
+        // 用户把口令打错了：报口令不对，别把 DEK 封在这一串上。
+        assert!(matches!(result, Err(AccountError::Credentials(_))));
+    }
+
+    #[test]
+    fn discarding_an_unopenable_wrap_voids_the_key_and_rebuilds_with_the_verified_password() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::cloud_sync::{self, Dek};
+        use super::super::service::{
+            AccountError, AccountService, AuthReply, CodeSent, DocumentReply, DownloadedDocument,
+            ListedDocument, MeReply, RegisterReply, ServerSyncKey, SharedAccountService, SyncKey,
+            SyncKeyRequest, SyncKeyUpload, SyncKind, UploadError,
+        };
+        use crate::secrets::InMemoryDekCache;
+
+        let dek = Dek::generate();
+        let salt = cloud_sync::generate_salt();
+        let old_kek = cloud_sync::derive_key("OldPassword#2025", &salt).unwrap();
+        let key = SyncKey {
+            version: 1,
+            ciphertext: cloud_sync::wrap_dek(&old_kek, &dek).unwrap(),
+            salt,
+            recovery: None,
+            set_at: "2026-12-31T00:00:00Z".into(),
+        };
+
+        #[derive(Default)]
+        struct Recording {
+            discarded: AtomicUsize,
+            created: AtomicUsize,
+            uploaded: AtomicUsize,
+        }
+
+        impl AccountService for Recording {
+            fn login(&self, _: &str, _: &str) -> Result<AuthReply, AccountError> {
+                unimplemented!()
+            }
+            fn register(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&SyncKeyUpload>,
+            ) -> Result<RegisterReply, AccountError> {
+                unimplemented!()
+            }
+            fn request_email_code(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn request_password_code(&self, _: &str) -> Result<CodeSent, AccountError> {
+                unimplemented!()
+            }
+            fn reset_password(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&SyncKeyUpload>,
+                _: bool,
+            ) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+            fn me(&self, _: &str) -> Result<MeReply, AccountError> {
+                unimplemented!()
+            }
+            fn logout(&self, _: &str) -> Result<(), AccountError> {
+                Ok(())
+            }
+            fn list_documents(&self, _: &str) -> Result<Vec<ListedDocument>, AccountError> {
+                Ok(Vec::new())
+            }
+            fn put_sync_key(&self, _: &str, req: &SyncKeyRequest) -> Result<SyncKey, AccountError> {
+                match req {
+                    SyncKeyRequest::Create {
+                        expect_dek_version: 0,
+                        sync_key,
+                    } => {
+                        self.created.fetch_add(1, Ordering::SeqCst);
+                        Ok(SyncKey {
+                            version: 1,
+                            ciphertext: sync_key.ciphertext.clone(),
+                            salt: sync_key.salt.clone(),
+                            recovery: sync_key.recovery.clone(),
+                            set_at: "2026-12-31T01:00:00Z".into(),
+                        })
+                    }
+                    _ => panic!("discard & rebuild must claim the key with mode=create"),
+                }
+            }
+            fn discard_sync_key(&self, _: &str, _: &str) -> Result<(), AccountError> {
+                self.discarded.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn upload_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                body: Vec<u8>,
+                sha256: &str,
+                _: Option<i64>,
+                crypto: u8,
+            ) -> Result<DocumentReply, UploadError> {
+                assert_eq!(crypto, 2, "rebuild must only upload crypto=2");
+                self.uploaded.fetch_add(1, Ordering::SeqCst);
+                Ok(DocumentReply {
+                    version: 1,
+                    size: body.len() as u64,
+                    sha256: sha256.to_string(),
+                    created_at: "2026-12-31T01:01:00Z".into(),
+                    crypto: Some(2),
+                })
+            }
+            fn download_document(
+                &self,
+                _: &str,
+                _: SyncKind,
+                _: i64,
+            ) -> Result<DownloadedDocument, AccountError> {
+                unimplemented!()
+            }
+            // `mode=discard` 已经清空了云端，不该再走只删旧版文档那条路。
+            fn clear_legacy_documents(&self, _: &str) -> Result<(), AccountError> {
+                unimplemented!()
+            }
+        }
+
+        let fake = Arc::new(Recording::default());
+        let service: SharedAccountService = fake.clone();
+        let cache: crate::secrets::SharedDekCache = Arc::new(InMemoryDekCache::default());
+
+        let outcome = super::discard_and_rebuild_blocking(
+            &service,
+            "tok",
+            "alice",
+            &ServerSyncKey::Set(key),
+            None,
+            &cache,
+            Some("NewPassword#2026"),
+            None,
+            br#"{"hosts":[]}"#.to_vec(),
+        )
+        .unwrap();
+
+        assert_eq!(fake.discarded.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.created.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.uploaded.load(Ordering::SeqCst), 1);
+        assert!(outcome.issued_recovery.is_some());
+        // 新 DEK 封在刚被服务端接受的那份口令上，换台设备登录就解得开。
+        let kek = cloud_sync::derive_key("NewPassword#2026", &outcome.server_key.salt).unwrap();
+        let reopened = cloud_sync::unwrap_dek(&kek, &outcome.server_key.ciphertext).unwrap();
+        assert!(Some(&reopened) == outcome.dek.as_ref());
     }
 }

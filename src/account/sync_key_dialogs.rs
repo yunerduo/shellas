@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use super::cloud_sync::{check_recovery_code, format_recovery_code, normalize_recovery_code};
 use super::describe::recovery_code_problem;
+use super::model::CloudSyncStatus;
 use super::service::{ServerSyncKey, SyncKind};
 use super::store::AccountStore;
 use crate::i18n::t;
@@ -782,9 +783,13 @@ impl DiscardRebuildForm {
             if matches!(account.server_sync_key(), ServerSyncKey::Unset) {
                 // The password becomes the wrap of the key created here.
                 Some(t!("account.discard.login_password_hint"))
+            } else if account.snapshot().cloud_sync_status == CloudSyncStatus::NeedsRewrap {
+                // The wrap is unopenable: the server checks this password and
+                // then the cloud copy goes.
+                Some(t!("account.discard.rewrap_password_hint"))
             } else if !account.has_dek() {
                 // A key exists on the server; the password is tried against
-                // it, and may well not open it.
+                // it, and clears the cloud copy if it cannot open it.
                 Some(t!("account.discard.unlock_password_hint"))
             } else {
                 None
