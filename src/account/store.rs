@@ -238,8 +238,9 @@ pub struct AccountStore {
     sync_enabled: bool,
     /// Whether self-service password reset is enabled by admin.
     allow_self_reset: bool,
-    /// True when `sync_key` could not be unwrapped with the login password or
-    /// server reported `needs_rewrap`. Blocks all local `crypto=2` uploads.
+    /// True when this computer has no way to open the account's DEK: neither
+    /// the login password nor the keychain cache. Display only — it describes
+    /// the cloud wrap, not what this machine may write, so it gates nothing.
     needs_rewrap: bool,
     /// True when legacy `crypto=1` documents were detected on the server.
     migration_required: bool,
@@ -901,8 +902,10 @@ impl AccountStore {
     }
 
     /// Sign in with the account server. If `sync_key` is present, unwrap the
-    /// DEK immediately with the login password and cache it per account; if
-    /// unwrapping fails, stop `crypto=2` uploads and report `needs_rewrap`.
+    /// DEK immediately with the login password and cache it per account. If
+    /// that fails but the keychain still holds a DEK, unlock with the cached
+    /// copy and re-wrap the cloud one with the password the server just
+    /// accepted; report `needs_rewrap` only when neither works.
     pub fn login(&mut self, username: String, password: Zeroizing<String>, cx: &mut Context<Self>) {
         if self.phase == AccountPhase::SigningIn {
             return;
@@ -2909,7 +2912,8 @@ impl AccountStore {
         let Some(token) = self.token.clone() else {
             return;
         };
-        // Strictly refuse uploads when `needs_rewrap`, disabled, rollback, or locked.
+        // Strictly refuse uploads when disabled, rollback detected, or the DEK
+        // is locked. `needs_rewrap` is not part of the check on purpose.
         let Some(key) = self.sync_key_material() else {
             return;
         };

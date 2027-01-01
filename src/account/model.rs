@@ -383,9 +383,10 @@ pub enum CloudSyncStatus {
     /// Legacy `crypto=1` documents exist on server; one-time migration or
     /// discard & rebuild is needed.
     MigrationRequired,
-    /// DEK wrap mismatch (`sync_key` could not be unwrapped with login
-    /// password, or server reported `dek_state == "needs_rewrap"`). Local
-    /// `crypto=2` uploads are blocked until recovered or rebuilt.
+    /// DEK wrap mismatch: this computer can open neither the cloud wrap nor a
+    /// cached copy. `crypto=2` writes are impossible because there is no DEK,
+    /// not because this state is consulted; recovering with the recovery code
+    /// or discarding the cloud copy clears it.
     NeedsRewrap,
 }
 
