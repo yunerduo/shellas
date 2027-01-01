@@ -4,6 +4,15 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/package.yml`, see `docs/release.md`) extracts the matching section from `CHANGELOG.zh.md` for the update manifest, the website changelog, and the in-app update dialog. Written in Markdown, for users.
 
+## [0.1.31]
+
+### Fixed
+
+- Fixed a trap in cloud sync's "create sync key" step: the password typed into the dialog used to become the key's wrap with no check, so a typo went unnoticed and every new computer failed to open the cloud key later, leaving only the original machine working. The password is now checked with the server first and a mismatch is reported on the spot instead of being written.
+- An account that has already unlocked its key on another computer is no longer mistaken for "the cloud key cannot be opened" at sign-in: the locally saved key is used, and the cloud copy is re-wrapped with the current password on the way, so other computers can open it too.
+- One computer reporting that the cloud key cannot be opened no longer stops uploads on the computers that still can open it.
+- In the "key wrap mismatch" state, account settings offers "discard and rebuild" again: after confirmation the server checks the current password, deletes the unreadable cloud copy, and rebuilds it from this computer. A wrong password deletes nothing.
+
 ## [0.1.30]
 
 ### Fixed
